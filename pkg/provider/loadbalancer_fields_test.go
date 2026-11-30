@@ -163,6 +163,7 @@ func TestReconcileManagedFields(t *testing.T) {
 			Ports:       []corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80, NodePort: 30001}},
 			ExternalIPs: []string{"203.0.113.5"}, LoadBalancerIP: "203.0.113.6",
 			LoadBalancerSourceRanges: []string{"203.0.113.0/24"},
+			ExternalTrafficPolicy:    corev1.ServiceExternalTrafficPolicyLocal,
 		},
 	}
 	before := tenant.DeepCopy()
@@ -193,6 +194,7 @@ func TestReconcileManagedFields(t *testing.T) {
 		}
 	}
 	if len(infra.Spec.ExternalIPs) != 0 || infra.Spec.LoadBalancerIP != "" ||
+		infra.Spec.ExternalTrafficPolicy != corev1.ServiceExternalTrafficPolicyLocal ||
 		infra.Spec.HealthCheckNodePort != 32001 || infra.Spec.Ports[0].NodePort != 31001 ||
 		*infra.Spec.LoadBalancerClass != "infra.example/lb" ||
 		!reflect.DeepEqual(infra.Spec.LoadBalancerSourceRanges, tenant.Spec.LoadBalancerSourceRanges) ||

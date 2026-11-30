@@ -882,6 +882,58 @@ var _ = Describe("LoadBalancer", func() {
 			Expect(err).Should(MatchError(expectedError))
 		})
 
+		DescribeTable("reconciles external traffic policy without changing backend ownership",
+			func(oldPolicy, newPolicy corev1.ServiceExternalTrafficPolicy, selectorless, epsEnabled, wantUpdate bool) {
+				if selectorless {
+					lb.config.Selectorless = pointer.Bool(true)
+				}
+				if epsEnabled {
+					lb.config.EnableEPSController = pointer.Bool(true)
+				}
+				tenantService.Spec.ExternalTrafficPolicy = oldPolicy
+				infra := generateInfraService(tenantService, lb.createLoadBalancerServicePorts(tenantService))
+				if selectorless {
+					infra.Spec.Selector = nil
+				} else if !epsEnabled && oldPolicy == corev1.ServiceExternalTrafficPolicyLocal {
+					infra.Spec.Selector = map[string]string{
+						TenantNodeRoleLabelKey: "worker", TenantClusterNameLabelKey: clusterName,
+					}
+				}
+				if oldPolicy == corev1.ServiceExternalTrafficPolicyLocal {
+					infra.Spec.HealthCheckNodePort = 30905
+				}
+				infra.Spec.Ports[0].NodePort = 30906
+				infra.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: loadBalancerIP}}
+				tenantService.Spec.ExternalTrafficPolicy = newPolicy
+				if newPolicy == corev1.ServiceExternalTrafficPolicyLocal {
+					tenantService.Spec.HealthCheckNodePort = 30904
+				}
+
+				c.EXPECT().Get(ctx, client.ObjectKeyFromObject(infra), gomock.AssignableToTypeOf(infra)).
+					Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) {
+						infra.DeepCopyInto(obj.(*corev1.Service))
+					})
+				if wantUpdate {
+					expected := infra.DeepCopy()
+					expected.Spec.ExternalTrafficPolicy = newPolicy
+					expected.Spec.HealthCheckNodePort = 0
+					c.EXPECT().Update(ctx, expected).Return(nil)
+				}
+
+				status, err := lb.EnsureLoadBalancer(ctx, clusterName, tenantService, nodes)
+				Expect(err).NotTo(HaveOccurred(), "reconciling the mirror Service")
+				Expect(status).To(Equal(&infra.Status.LoadBalancer), "preserving the existing VIP")
+			},
+			Entry("Cluster to Local in HyperShift selectorless mode", corev1.ServiceExternalTrafficPolicyCluster, corev1.ServiceExternalTrafficPolicyLocal, true, false, true),
+			Entry("Local to Cluster in HyperShift selectorless mode", corev1.ServiceExternalTrafficPolicyLocal, corev1.ServiceExternalTrafficPolicyCluster, true, false, true),
+			Entry("Cluster to Local with the worker selector", corev1.ServiceExternalTrafficPolicyCluster, corev1.ServiceExternalTrafficPolicyLocal, false, false, true),
+			Entry("Local to Cluster with the worker selector", corev1.ServiceExternalTrafficPolicyLocal, corev1.ServiceExternalTrafficPolicyCluster, false, false, true),
+			Entry("Local to Cluster with an always-selectorless provider controller", corev1.ServiceExternalTrafficPolicyLocal, corev1.ServiceExternalTrafficPolicyCluster, true, true, true),
+			Entry("leaves an unchanged selectorless Service alone", corev1.ServiceExternalTrafficPolicyLocal, corev1.ServiceExternalTrafficPolicyLocal, true, true, false),
+			Entry("defers Cluster to Local when a selector handoff is required", corev1.ServiceExternalTrafficPolicyCluster, corev1.ServiceExternalTrafficPolicyLocal, false, true, false),
+			Entry("defers Local to Cluster when a selector handoff is required", corev1.ServiceExternalTrafficPolicyLocal, corev1.ServiceExternalTrafficPolicyCluster, false, true, false),
+		)
+
 		// expectCreatedInfraService returns the infra Service that the provider is
 		// expected to create for the current tenantService, asserting on it and
 		// then satisfying the post-create status poll.
