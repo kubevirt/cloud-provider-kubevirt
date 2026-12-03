@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net"
 	"regexp"
 
 	corev1 "k8s.io/api/core/v1"
@@ -136,14 +137,16 @@ func (i *instancesV2) getNodeAddresses(ifs []kubevirtv1.VirtualMachineInstanceNe
 	var addrs []corev1.NodeAddress
 
 	foundInternalIP := false
-	// Find the default interface and add all its IP addresses (supports dual-stack)
+	// Find the default interface and add all its routable IP addresses (supports dual-stack)
 	for _, iface := range ifs {
 		if iface.Name != "default" {
 			continue
 		}
 
 		for _, ip := range iface.IPs {
-			if ip != "" {
+			// Link-local addresses are only valid on a single link, so they
+			// cannot be used to reach the node from outside the guest.
+			if ip != "" && !isLinkLocalUnicast(ip) {
 				v1helper.AddToNodeAddresses(&addrs, corev1.NodeAddress{
 					Type:    corev1.NodeInternalIP,
 					Address: ip,
@@ -161,13 +164,18 @@ func (i *instancesV2) getNodeAddresses(ifs []kubevirtv1.VirtualMachineInstanceNe
 	// contacting the qemu guest agent.
 	if !foundInternalIP {
 		for _, prevAddr := range prevAddrs {
-			if prevAddr.Type == corev1.NodeInternalIP {
+			if prevAddr.Type == corev1.NodeInternalIP && !isLinkLocalUnicast(prevAddr.Address) {
 				v1helper.AddToNodeAddresses(&addrs, prevAddr)
 			}
 		}
 	}
 
 	return addrs
+}
+
+func isLinkLocalUnicast(address string) bool {
+	ip := net.ParseIP(address)
+	return ip != nil && ip.IsLinkLocalUnicast()
 }
 
 func (i *instancesV2) getRegionAndZone(ctx context.Context, nodeName string) (string, string, error) {
