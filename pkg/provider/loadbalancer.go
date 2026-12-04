@@ -145,7 +145,8 @@ func (lb *loadbalancer) UpdateLoadBalancer(context.Context, string, *corev1.Serv
 }
 
 // reconcileLoadBalancerService updates an existing infra Service so that its
-// ports and the security-relevant mirrored fields (allowlisted annotations,
+// ports, external traffic policy (when backend ownership is unchanged),
+// and the security-relevant mirrored fields (allowlisted annotations,
 // loadBalancerSourceRanges, loadBalancerIP) match what the
 // tenant Service is currently allowed to request. It also strips fields that
 // must never be present (externalIPs), which cleans up infra Services created by
@@ -177,6 +178,21 @@ func (lb *loadbalancer) reconcileLoadBalancerService(ctx context.Context, servic
 	}
 	if rangeErr == nil && !equality.Semantic.DeepEqual(ports, lbService.Spec.Ports) {
 		lbService.Spec.Ports = ports
+		changed = true
+	}
+
+	// The provider's EndpointSlice controller needs a selector handoff when
+	// switching policies, unless the mirror stays selectorless. Leave that
+	// handoff to a separate change. HyperShift keeps its mirrors selectorless
+	// and manages their EndpointSlices independently.
+	selectorless := lb.config.Selectorless != nil && *lb.config.Selectorless
+	usesProviderEndpointSlices := lb.config.EnableEPSController != nil && *lb.config.EnableEPSController
+	if rangeErr == nil && (selectorless || !usesProviderEndpointSlices) &&
+		service.Spec.ExternalTrafficPolicy != lbService.Spec.ExternalTrafficPolicy {
+		lbService.Spec.ExternalTrafficPolicy = service.Spec.ExternalTrafficPolicy
+		if lbService.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyCluster {
+			lbService.Spec.HealthCheckNodePort = 0
+		}
 		changed = true
 	}
 
