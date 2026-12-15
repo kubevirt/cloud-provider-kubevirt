@@ -205,13 +205,12 @@ the proto if you want to wire them to config.
 * **`pendingStatus()` is currently unused** — provisioning is synchronous, so
   nothing publishes a `pending` hostname. Remove it or use it if you make the
   path asynchronous.
-* **Transport is plaintext.** `cloud.go` dials with
-  `insecure.NewCredentials()`; the `apiKey` bearer token rides on that. Adding
-  TLS means changing `DialOpts` and flipping `apiKeyCreds.RequireTransportSecurity`.
-  `normalizeServerAddr` therefore rejects an `https://` address instead of
-  stripping the scheme and dialing plaintext behind the operator's back.
+* **Transport is always TLS.** `transportCredentials` verifies against
+  `rpcCAFile`, or the system roots, unless `rpcInsecureSkipVerify` is set;
+  setting both is an error. `apiKeyCreds.RequireTransportSecurity` is true and
+  `normalizeServerAddr` rejects an `http://` address.
 * **`rpcServerAddr` is normalised before dialing.** gRPC wants `host:port`; an
-  `http://host:port` URL is dialed verbatim and fails with `too many colons in
+  `https://host:port` URL is dialed verbatim and fails with `too many colons in
   address`, which points nowhere near the real problem. `normalizeServerAddr`
   accepts both forms and leaves gRPC's own resolver targets (`dns:`, `unix:`,
   `passthrough:`) alone.
@@ -226,7 +225,7 @@ kubectl -n <ns> logs deploy/kubevirt-cloud-controller-manager -f
 kubectl get svc <name> -o jsonpath='{.metadata.annotations}{"\n"}{.status}' | jq
 
 # talk to the LoadBalancer API directly
-grpcurl -plaintext -H 'authorization: Bearer <apiKey>' \
+grpcurl -cacert ca.crt -H 'authorization: Bearer <apiKey>' \
   10.2.3.250:9000 loadbalancer.v1.LoadBalancerService/ListLoadBalancers
 
 # render the chart without installing

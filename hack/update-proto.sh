@@ -7,6 +7,12 @@
 # buf.build/bufbuild/protovalidate dependency from its module cache, so this
 # works offline once that module has been fetched at least once.
 #
+# Last synced from loadbalancer-api tag v0.3.0-ac. Read the proto from the tag
+# (git show <tag>:proto/loadbalancer/v1/loadbalancer.proto) and remove the
+# google.api.http and connectrest.v1.rest options and their two imports before
+# passing it in: the REST mapping is not needed by a gRPC client and its protos
+# are not vendored.
+#
 # Usage:
 #   hack/update-proto.sh [path/to/loadbalancer.proto]
 

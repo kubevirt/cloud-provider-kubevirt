@@ -29,8 +29,9 @@ service LoadBalancerService {
   // Sets fip_state to PROVISIONING. The LB must be in READY state.
   rpc AllocateFloatingIp(AllocateFloatingIpRequest) returns (AllocateFloatingIpResponse);
 
-  // ReleaseFloatingIp initiates removal of the floating IP from a load balancer.
-  // Sets fip_state to REMOVING.
+  // ReleaseFloatingIp detaches the floating IP from a load balancer and keeps it
+  // allocated to the tenant, or deletes it when delete_floating_ip is set. Sets
+  // fip_state to REMOVING.
   rpc ReleaseFloatingIp(ReleaseFloatingIpRequest) returns (ReleaseFloatingIpResponse);
 
   // UpdateLoadBalancer patches the configuration of an existing load balancer.
@@ -79,14 +80,24 @@ service LoadBalancerService {
   // DeleteRules removes one or more rules from a listener.
   rpc DeleteRules(DeleteRulesRequest) returns (DeleteRulesResponse);
 
-  // SetRulePriorities reorders the rules of a listener.
-  //
-  // Priority is the position of a rule in the listener's rule list. It is NOT
-  // an absolute evaluation order: the underlying data plane matches by
-  // specificity first (exact path, then longest prefix, then method, then most
-  // header matches, then most query-param matches) and only falls back to this
-  // order to break a tie between equally specific rules.
+  // SetRulePriorities changes the order returned by the API.
+  // Gateway API determines request precedence between HTTPRoutes.
   rpc SetRulePriorities(SetRulePrioritiesRequest) returns (SetRulePrioritiesResponse);
+
+  // --- API keys ---
+
+  // CreateApiKey issues a credential, so it is Connect-only (docs/rest-api.md).
+  rpc CreateApiKey(CreateApiKeyRequest) returns (CreateApiKeyResponse);
+  // ListApiKeys never returns key values. A load balancer holds a bounded
+  // number of keys, so the list is not paginated.
+  rpc ListApiKeys(ListApiKeysRequest) returns (ListApiKeysResponse);
+  // ListApiKeyUsage returns the latest quota readings for the requested keys
+  // and, with refresh, queues a new reading for the controller to take.
+  rpc ListApiKeyUsage(ListApiKeyUsageRequest) returns (ListApiKeyUsageResponse);
+  // ModifyApiKey can rotate a key and return the new value, so it is
+  // Connect-only like CreateApiKey.
+  rpc ModifyApiKey(ModifyApiKeyRequest) returns (ModifyApiKeyResponse);
+  rpc DeleteApiKeys(DeleteApiKeysRequest) returns (DeleteApiKeysResponse);
 
   // --- Health ---
 
@@ -109,6 +120,16 @@ service LoadBalancerService {
   // correctly. Check auth_enforced on the response before drawing that
   // conclusion — see the field comment.
   rpc AuthenticatedPing(AuthenticatedPingRequest) returns (AuthenticatedPingResponse);
+
+  // ValidateControllerConfig checks the settings a loadbalancer-controller is
+  // installed with against what this API runs with: the data key that seals
+  // stored secrets, and the database. The installer must not connect to the
+  // database itself, so the API does the connecting. See the request and
+  // response for what is compared and what is never returned.
+  //
+  // It takes a database password, so it is Connect-only (docs/rest-api.md) and
+  // is rate limited and serialised on top of the API key.
+  rpc ValidateControllerConfig(ValidateControllerConfigRequest) returns (ValidateControllerConfigResponse);
 }
 
 // ---------------------------------------------------------------------------
@@ -150,6 +171,81 @@ message AuthenticatedPingResponse {
   // token, including a wrong one. A caller validating its configuration must
   // require auth_enforced=true before reporting the credential as good.
   bool auth_enforced = 3;
+
+  // data_key_set is true when this API seals new secrets with a data key
+  // (LB_DATA_KEY). False means it stores them as plaintext.
+  bool data_key_set = 4;
+
+  // data_key_id is the id of that key, the <id> in the "v1:<id>:" prefix of a
+  // sealed value; empty when there is no key. It is a short digest of the key,
+  // never the key itself.
+  string data_key_id = 5;
+
+  // previous_data_key_ids are the ids of the earlier keys this API still opens
+  // values with (LB_DATA_PREVIOUS_KEYS). Ids only, never key material.
+  repeated string previous_data_key_ids = 6;
+}
+
+// ControllerDatabase is the database connection a controller was given.
+message ControllerDatabase {
+  // host is a name or an address. Every address it resolves to must be a global
+  // unicast one: loopback, link-local, multicast, unspecified and broadcast
+  // addresses are refused, so the call cannot be used to probe the API's own
+  // host or its cloud metadata service.
+  string host = 1 [(buf.validate.field).string = {min_len: 1, max_len: 253}];
+  // port must be 1-65535; port 0 is refused.
+  uint32 port = 2 [(buf.validate.field).uint32 = {gte: 1, lte: 65535}];
+  string user = 3 [(buf.validate.field).string = {min_len: 1, max_len: 128}];
+  // password is used for one connection and never logged, stored or returned.
+  // debug_redact marks it for tools that honour the option; the Go protobuf
+  // runtime does not, so the server never prints the request message.
+  string password = 4 [
+    (buf.validate.field).string.max_len = 256,
+    debug_redact = true
+  ];
+  string name = 5 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
+}
+
+message ValidateControllerConfigRequest {
+  // data_key_id is the id of the data key the controller has (the id in
+  // "v1:<id>:", as AuthenticatedPing reports it for this API); empty when the
+  // controller has none.
+  string data_key_id = 1 [(buf.validate.field).string.pattern = "^([0-9a-f]{16})?$"];
+  // previous_data_key_ids are the ids of the earlier keys the controller can
+  // still open values with.
+  repeated string previous_data_key_ids = 2 [(buf.validate.field).repeated = {
+    max_items: 16
+    items: {string: {pattern: "^[0-9a-f]{16}$"}}
+  }];
+  ControllerDatabase database = 3 [(buf.validate.field).required = true];
+}
+
+message ValidateControllerConfigResponse {
+  // data_key_matches: the controller's current key is this API's current key
+  // (or neither has one).
+  bool data_key_matches = 1;
+
+  // previous_keys_cover: every key this API still opens values with is one the
+  // controller also has, as its current or a previous key. A value sealed with
+  // an older key stays readable only while this is true.
+  bool previous_keys_cover = 2;
+
+  // database_valid: the controller's database settings reach the same database
+  // this API uses.
+  bool database_valid = 3;
+
+  // database_failure says why database_valid is false, as one of these fixed
+  // texts, and is empty when it is true:
+  //   "cannot connect"                      refused, filtered, timed out or not resolvable
+  //   "login refused"                       the user or password is not accepted, or it may not read the schema
+  //   "database not found"                  connected, but there is no such database
+  //   "schema missing"                      the database exists but this API's schema is not in it
+  //   "different database from the API's"   a database with this API's schema, but not this API's
+  string database_failure = 4;
+
+  // message is a short human-readable summary. It never carries a driver
+  // error, an address or a connection string.
+  string message = 5;
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +323,21 @@ enum QueryParamMatchType {
   QUERY_PARAM_MATCH_TYPE_REGEX = 2;
 }
 
+// ManagedByType says which product or controller owns a load balancer. It is
+// set when the resource is created and never changes. Resources created
+// directly through the console or API have no owner.
+enum ManagedByType {
+  MANAGED_BY_TYPE_UNSPECIFIED = 0;
+  // cloud-be products. Any caller may set these: the API has one key and the
+  // owner only records who created the load balancer.
+  MANAGED_BY_TYPE_CLOUD_ALB = 1;
+  MANAGED_BY_TYPE_CLOUD_NLB = 2;
+  MANAGED_BY_TYPE_CLOUD_API_GATEWAY = 3;
+  // Cloud controller managers.
+  MANAGED_BY_TYPE_KUBEVIRT_CCM = 4;
+  MANAGED_BY_TYPE_OPENSTACK_CCM = 5;
+}
+
 enum FipState {
   FIP_STATE_UNSPECIFIED = 0;
   // FIP_STATE_NONE means no floating IP is assigned or requested.
@@ -246,11 +357,22 @@ enum FipState {
 // BackendRef is a single upstream endpoint the load balancer forwards to.
 // It is an endpoint inside a RuleBackend, not a target of a listener.
 message BackendRef {
-  string ip = 1 [(buf.validate.field).string.ip = true];
+  string ip = 1 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).string.ip = true
+  ];
   int32 port = 2 [(buf.validate.field).int32 = {
     gte: 1
     lte: 65535
   }];
+  // Fully qualified DNS name for a forwarding endpoint in the load balancer's VPC.
+  string hostname = 3 [(buf.validate.field).string.max_len = 254];
+
+  option (buf.validate.message).cel = {
+    id: "backend-ref-address"
+    message: "provide exactly one IP address or DNS hostname"
+    expression: "(this.ip != '') != (this.hostname != '')"
+  };
 }
 
 // HttpPathMatch matches the request path.
@@ -314,6 +436,38 @@ message HttpRouteMatch {
 // RuleBackend is one weighted forwarding target of a rule. It is realised as a
 // single upstream cluster containing every endpoint listed here, and receives
 // weight / (sum of the rule's weights) of the traffic matching the rule.
+message HttpsBackend {
+  string hostname = 1 [(buf.validate.field).string = {min_len: 1, max_len: 253}];
+  // Zero means 443.
+  int32 port = 2 [(buf.validate.field).int32 = {gte: 0, lte: 65535}];
+  // Optional PEM CA bundle. When empty, Envoy uses the system trust store.
+  string ca_bundle = 3 [(buf.validate.field).string.max_bytes = 32768];
+}
+
+// BackendTls enables certificate-verified TLS for a backend's endpoint list.
+message BackendTls {
+  // Defaults to the shared DNS hostname when every endpoint uses that name.
+  // With skip_verify it is optional and only sent as SNI.
+  string server_name = 1 [(buf.validate.field).string.max_len = 253];
+  // Optional PEM CA bundle. When empty, Envoy uses the system trust store.
+  string ca_bundle = 2 [(buf.validate.field).string.max_bytes = 32768];
+  // Ignored. A DNS endpoint may resolve inside the VPC or to a public address
+  // without it. Still accepted so existing clients keep working.
+  bool public_dns = 3 [deprecated = true];
+  // Encrypt without verifying the backend's certificate, as an AWS ALB does
+  // for its targets: no CA and no hostname check, so a self-signed
+  // certificate works. Cannot be combined with ca_bundle.
+  bool skip_verify = 4;
+}
+
+// BackendProtocolVersion selects the HTTP version used on the upstream connection.
+enum BackendProtocolVersion {
+  BACKEND_PROTOCOL_VERSION_UNSPECIFIED = 0;
+  BACKEND_PROTOCOL_VERSION_HTTP1 = 1;
+  BACKEND_PROTOCOL_VERSION_H2C = 2;
+  BACKEND_PROTOCOL_VERSION_GRPC = 3;
+}
+
 message RuleBackend {
   // id is a server-assigned UUID. It is stable for the life of the backend and
   // is what ties this backend to its generated infrastructure, so reordering
@@ -322,19 +476,319 @@ message RuleBackend {
   // name is an optional human-readable label.
   string name = 2 [(buf.validate.field).string.max_len = 255];
   // weight is this backend's share of the rule's traffic, relative to the other
-  // backends of the same rule. Defaults to 1 when unset.
+  // backends of the same rule. A new backend defaults to 1 when unset; an
+  // existing backend sent without a weight is treated as 0, as before.
   //
   // A weight of 0 removes the backend from the rotation entirely — it does not
-  // mean "an equal share".
-  int32 weight = 3 [(buf.validate.field).int32 = {
+  // mean "an equal share". Set it explicitly to add a backend already drained.
+  optional int32 weight = 3 [(buf.validate.field).int32 = {
     gte: 0
     lte: 1000000
   }];
   // endpoints are the upstream addresses making up this backend.
-  repeated BackendRef endpoints = 4 [(buf.validate.field).repeated = {
-    min_items: 1
-    max_items: 256
+  repeated BackendRef endpoints = 4 [(buf.validate.field).repeated.max_items = 256];
+  // HTTPS integration with a public DNS name and certificate verification.
+  HttpsBackend https_backend = 5;
+  // Omit to use the default upstream protocol. H2C is cleartext only.
+  BackendProtocolVersion protocol_version = 6 [(buf.validate.field).enum.defined_only = true];
+
+  // Optional TLS for endpoints. Mutually exclusive with https_backend.
+  BackendTls backend_tls = 7;
+
+  option (buf.validate.message).cel = {
+    id: "backend-endpoint-kind"
+    message: "provide endpoint addresses with optional backend TLS, or one legacy HTTPS hostname"
+    expression: "has(this.https_backend) ? size(this.endpoints) == 0 && !has(this.backend_tls) : size(this.endpoints) > 0"
+  };
+}
+
+message Header {
+  string name = 1 [(buf.validate.field).string = {min_len: 1, max_len: 256}];
+  string value = 2 [(buf.validate.field).string.max_len = 4096];
+}
+
+message HeaderModifier {
+  repeated Header set = 1 [(buf.validate.field).repeated.max_items = 16];
+  repeated Header add = 2 [(buf.validate.field).repeated.max_items = 16];
+  repeated string remove = 3 [(buf.validate.field).repeated.max_items = 16];
+}
+
+message RegexRewrite {
+  string pattern = 1 [(buf.validate.field).string = {min_len: 1, max_len: 1024}];
+  string substitution = 2 [(buf.validate.field).string.max_len = 1024];
+}
+
+message UrlRewrite {
+  string hostname = 1 [(buf.validate.field).string.max_len = 253];
+  oneof path {
+    string replace_prefix = 2 [(buf.validate.field).string.max_len = 1024];
+    string replace_full = 3 [(buf.validate.field).string.max_len = 1024];
+    RegexRewrite regex = 4;
+  }
+}
+
+message DirectResponse {
+  // 0 means 200.
+  int32 status_code = 1 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).int32 = {gte: 200, lte: 599}
+  ];
+  string content_type = 2 [(buf.validate.field).string.max_len = 256];
+  string body = 3 [(buf.validate.field).string.max_len = 4096];
+}
+
+message Redirect {
+  string scheme = 1 [(buf.validate.field).string = {in: ["", "http", "https"]}];
+  string hostname = 2 [(buf.validate.field).string.max_len = 253];
+  int32 port = 3 [(buf.validate.field).int32 = {gte: 0, lte: 65535}];
+  oneof path {
+    string replace_prefix = 4 [(buf.validate.field).string.max_len = 1024];
+    string replace_full = 5 [(buf.validate.field).string.max_len = 1024];
+  }
+  int32 status_code = 6 [(buf.validate.field).int32 = {in: [0, 301, 302, 303, 307, 308]}];
+}
+
+enum RetryTrigger {
+  RETRY_TRIGGER_UNSPECIFIED = 0;
+  RETRY_TRIGGER_5XX = 1;
+  RETRY_TRIGGER_GATEWAY_ERROR = 2;
+  RETRY_TRIGGER_RESET = 3;
+  RETRY_TRIGGER_CONNECT_FAILURE = 4;
+  RETRY_TRIGGER_RETRIABLE_4XX = 5;
+  RETRY_TRIGGER_REFUSED_STREAM = 6;
+  RETRY_TRIGGER_RETRIABLE_STATUS_CODES = 7;
+}
+
+message RetryPolicy {
+  int32 num_retries = 1 [(buf.validate.field).int32 = {gte: 1, lte: 10}];
+  repeated RetryTrigger retry_on = 2 [(buf.validate.field).repeated = {
+    max_items: 7
+    unique: true
+    items: {enum: {defined_only: true, not_in: [0]}}
   }];
+  repeated int32 retry_on_status_codes = 3 [(buf.validate.field).repeated = {
+    max_items: 50
+    unique: true
+    items: {int32: {gte: 100, lte: 599}}
+  }];
+  int32 per_try_timeout_ms = 4 [(buf.validate.field).int32 = {gte: 0, lte: 3600000}];
+  int32 backoff_base_ms = 5 [(buf.validate.field).int32 = {gte: 0, lte: 3600000}];
+  int32 backoff_max_ms = 6 [(buf.validate.field).int32 = {gte: 0, lte: 3600000}];
+}
+
+enum Compression {
+  COMPRESSION_UNSPECIFIED = 0;
+  COMPRESSION_GZIP = 1;
+  COMPRESSION_BROTLI = 2;
+  COMPRESSION_ZSTD = 3;
+}
+
+message CircuitBreaker {
+  optional int64 max_connections = 1 [(buf.validate.field).int64 = {gte: 0, lte: 4294967295}];
+  optional int64 max_pending_requests = 2 [(buf.validate.field).int64 = {gte: 0, lte: 4294967295}];
+  optional int64 max_parallel_requests = 3 [(buf.validate.field).int64 = {gte: 0, lte: 4294967295}];
+}
+
+// OutlierDetection switches a backend endpoint off for a while after it keeps
+// failing (passive health checking). It watches the responses of real
+// traffic; no probes are sent. Every field is optional, and an unset field
+// uses the data plane default. At least one must be set.
+message OutlierDetection {
+  // consecutive_5xx is the number of 5xx responses in a row from one endpoint
+  // that ejects it. A 502, 503 or 504 is a 5xx too. Unset uses the default of
+  // 5, so ejection on repeated 5xx responses cannot be turned off.
+  optional int32 consecutive_5xx = 1 [(buf.validate.field).int32.gte = 1];
+  // consecutive_gateway_errors is the number of 502, 503 or 504 responses in a
+  // row from one endpoint that ejects it, counted separately from
+  // consecutive_5xx, so a lower value here ejects on gateway errors sooner.
+  // Unset adds no separate gateway error count.
+  optional int32 consecutive_gateway_errors = 2 [(buf.validate.field).int32.gte = 1];
+  // interval_ms is how often endpoints are evaluated, in milliseconds. 1000 to
+  // 3600000. Unset uses the default of 3000.
+  optional int32 interval_ms = 3 [(buf.validate.field).int32 = {gte: 1000, lte: 3600000}];
+  // base_ejection_time_ms is how long an endpoint stays ejected the first
+  // time, in milliseconds. 1000 to 86400000. Each further ejection of the same
+  // endpoint adds this time again. Unset uses the default of 30000.
+  optional int32 base_ejection_time_ms = 4 [(buf.validate.field).int32 = {gte: 1000, lte: 86400000}];
+  // max_ejection_percent is the largest share of a backend's endpoints that
+  // may be ejected at once. 1 to 100. Unset uses the default of 10. One failing
+  // endpoint is always ejected, even when it is the only one, whatever this is;
+  // this limits how many are ejected beyond that.
+  optional int32 max_ejection_percent = 5 [(buf.validate.field).int32 = {gte: 1, lte: 100}];
+  // panic_threshold is the share of a backend's endpoints, in percent, that must
+  // be healthy; below it the data plane ignores ejections and sends traffic to
+  // every endpoint again (panic mode). 0 to 100. Unset uses the default of 50,
+  // so a backend with one endpoint keeps receiving traffic after that endpoint
+  // is ejected. 0 turns panic mode off: ejected endpoints stay out of use, and a
+  // backend whose endpoints are all ejected answers 503 at once. It counts
+  // endpoints an active health check marks unhealthy too.
+  optional int32 panic_threshold = 6 [(buf.validate.field).int32 = {gte: 0, lte: 100}];
+}
+
+enum RateLimitUnit {
+  RATE_LIMIT_UNIT_UNSPECIFIED = 0;
+  RATE_LIMIT_UNIT_SECOND = 1;
+  RATE_LIMIT_UNIT_MINUTE = 2;
+  RATE_LIMIT_UNIT_HOUR = 3;
+  RATE_LIMIT_UNIT_DAY = 4;
+  RATE_LIMIT_UNIT_WEEK = 5;
+  RATE_LIMIT_UNIT_MONTH = 6;
+  RATE_LIMIT_UNIT_YEAR = 7;
+}
+
+enum RateLimitKey {
+  RATE_LIMIT_KEY_UNSPECIFIED = 0;
+  RATE_LIMIT_KEY_ALL = 1;
+  RATE_LIMIT_KEY_CLIENT_IP = 2;
+  RATE_LIMIT_KEY_API_KEY = 3;
+  RATE_LIMIT_KEY_HEADER = 4;
+}
+
+message LocalRateLimit {
+  int32 requests = 1 [(buf.validate.field).int32.gt = 0];
+  RateLimitUnit unit = 2 [(buf.validate.field).enum = {defined_only: true, not_in: [0, 5, 6, 7]}];
+  RateLimitKey per = 3 [(buf.validate.field).enum = {defined_only: true, not_in: [0]}];
+  string header_name = 4 [(buf.validate.field).string.max_len = 256];
+}
+
+// ResponseSource selects which responses an override rewrites. Unspecified
+// behaves like ALL.
+enum ResponseSource {
+  RESPONSE_SOURCE_UNSPECIFIED = 0;
+  RESPONSE_SOURCE_GATEWAY = 1;
+  RESPONSE_SOURCE_BACKEND = 2;
+  RESPONSE_SOURCE_ALL = 3;
+}
+
+message ResponseOverride {
+  repeated int32 status_codes = 1 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 50
+    unique: true
+    items: {int32: {gte: 100, lte: 599}}
+  }];
+  int32 new_status_code = 2 [(buf.validate.field).int32 = {gte: 0, lte: 599}];
+  string content_type = 3 [(buf.validate.field).string.max_len = 256];
+  string body = 4 [(buf.validate.field).string.max_len = 4096];
+  ResponseSource source = 5 [(buf.validate.field).enum.defined_only = true];
+}
+
+message Cors {
+  repeated string allow_origins = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 16, unique: true}];
+  repeated string allow_methods = 2 [(buf.validate.field).repeated.max_items = 16];
+  repeated string allow_headers = 3 [(buf.validate.field).repeated.max_items = 32];
+  repeated string expose_headers = 4 [(buf.validate.field).repeated.max_items = 32];
+  int32 max_age_seconds = 5 [(buf.validate.field).int32 = {gte: 0, lte: 86400}];
+  bool allow_credentials = 6;
+}
+
+message ClaimToHeader {
+  string claim = 1 [(buf.validate.field).string = {min_len: 1, max_len: 253}];
+  string header = 2 [(buf.validate.field).string = {min_len: 1, max_len: 256}];
+}
+
+message JwtClaim {
+  string name = 1 [(buf.validate.field).string = {min_len: 1, max_len: 253}];
+  repeated string values = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 128}];
+  bool string_array = 3;
+}
+
+message JwtAuthorizer {
+  string issuer = 1 [(buf.validate.field).string.max_len = 253];
+  repeated string audiences = 2 [(buf.validate.field).repeated = {max_items: 8, unique: true}];
+  oneof jwks {
+    option (buf.validate.oneof).required = true;
+    string jwks_uri = 3 [(buf.validate.field).string = {min_len: 1, max_len: 253}];
+    string local_jwks = 4 [(buf.validate.field).string = {min_len: 1, max_len: 8192}];
+  }
+  repeated ClaimToHeader claim_to_headers = 5 [(buf.validate.field).repeated.max_items = 16];
+}
+
+message ExtAuthorizer {
+  bool grpc = 1;
+  repeated BackendRef endpoints = 2 [(buf.validate.field).repeated.max_items = 16];
+  string hostname = 3 [(buf.validate.field).string.max_len = 253];
+  int32 port = 4 [(buf.validate.field).int32 = {gte: 0, lte: 65535}];
+  string path_prefix = 5 [(buf.validate.field).string.max_len = 1024];
+  repeated string headers_to_auth = 6 [(buf.validate.field).repeated.max_items = 32];
+  repeated string headers_to_backend = 7 [(buf.validate.field).repeated.max_items = 32];
+  int32 timeout_ms = 8 [(buf.validate.field).int32 = {gte: 0, lte: 60000}];
+  bool fail_open = 9;
+  int32 status_on_error = 10 [(buf.validate.field).int32 = {in: [0, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 421, 422, 423, 424, 426, 428, 429, 431, 500, 501, 502, 503, 504, 505, 506, 507, 508, 510, 511]}];
+}
+
+message ApiKeyAuthorizer {}
+
+message Authorizer {
+  string id = 1;
+  string name = 2 [(buf.validate.field).string = {min_len: 1, max_len: 128}];
+  oneof type {
+    option (buf.validate.oneof).required = true;
+    JwtAuthorizer jwt = 3;
+    ApiKeyAuthorizer api_key = 4;
+    ExtAuthorizer ext_auth = 5;
+  }
+}
+
+message RateLimitValue {
+  uint32 requests = 1 [(buf.validate.field).uint32.gt = 0];
+  RateLimitUnit unit = 2 [(buf.validate.field).enum = {defined_only: true, not_in: [0]}];
+}
+
+message UsagePlan {
+  string id = 1;
+  string name = 2 [(buf.validate.field).string = {min_len: 1, max_len: 128}];
+  RateLimitValue rate = 3;
+  RateLimitValue quota = 4;
+}
+
+message HttpPolicy {
+  Cors cors = 1;
+  repeated UsagePlan usage_plans = 3 [(buf.validate.field).repeated.max_items = 50];
+  // Defaults to x-api-key.
+  string api_key_header = 5 [(buf.validate.field).string.max_len = 256];
+  repeated Authorizer authorizers = 2 [(buf.validate.field).repeated.max_items = 16];
+  repeated ResponseOverride response_overrides = 4 [(buf.validate.field).repeated.max_items = 16];
+  // Optional shared rate across configured HTTP routes in this gateway.
+  RateLimitValue gateway_rate_limit = 6;
+}
+
+message RulePolicy {
+  // Zero uses Envoy's default.
+  int32 request_timeout_ms = 1 [(buf.validate.field).int32 = {gte: 0, lte: 3600000}];
+  HeaderModifier request_headers = 4;
+  HeaderModifier response_headers = 5;
+  UrlRewrite url_rewrite = 3;
+  DirectResponse direct_response = 6;
+  Redirect redirect = 7;
+  string authorizer_id = 8;
+  repeated string required_scopes = 9 [(buf.validate.field).repeated = {max_items: 16, unique: true}];
+  repeated JwtClaim required_claims = 10 [(buf.validate.field).repeated.max_items = 16];
+  repeated string allowed_client_cidrs = 11 [(buf.validate.field).repeated = {max_items: 64, unique: true}];
+  RetryPolicy retry = 2;
+  repeated LocalRateLimit rate_limits = 12 [(buf.validate.field).repeated.max_items = 16];
+  CircuitBreaker circuit_breaker = 13;
+  repeated Compression compression = 14 [(buf.validate.field).repeated = {
+    max_items: 3
+    unique: true
+    items: {enum: {defined_only: true, not_in: [0]}}
+  }];
+  int64 max_request_body_bytes = 15 [(buf.validate.field).int64 = {gte: 0, lte: 1073741824}];
+  repeated ResponseOverride response_overrides = 16 [(buf.validate.field).repeated.max_items = 16];
+  // Optional usage plan counted per verified JWT issuer and subject.
+  string jwt_usage_plan_id = 17;
+  // outlier_detection ejects endpoints that keep failing. HTTP rules with
+  // backends only.
+  OutlierDetection outlier_detection = 18;
+}
+
+message RuleStatus {
+  // The HTTPRoute generated for the rule.
+  string route_name = 1;
+  // True after the route and its policy have been accepted for the current configuration.
+  bool accepted = 2;
+  string reason = 3;
+  string message = 4;
 }
 
 // ListenerRule routes a subset of a listener's traffic to a set of weighted
@@ -346,35 +800,40 @@ message ListenerRule {
   string id = 1;
   // listener_id is the owning listener. Set on responses; ignored on create.
   string listener_id = 2;
-  // priority is the rule's position within the listener, lowest first.
-  //
-  // This breaks ties between equally specific rules. It does not override match
-  // specificity — see SetRulePriorities.
+  // priority is the rule's position in the API's listener rule list, lowest first.
   int32 priority = 3 [(buf.validate.field).int32.gte = 0];
   // matches are the conditions selecting this rule. HTTP only. An empty list
   // matches every request, which makes the rule a catch-all.
   repeated HttpRouteMatch matches = 4 [(buf.validate.field).repeated.max_items = 64];
   // backends are the weighted forwarding targets.
-  repeated RuleBackend backends = 5 [(buf.validate.field).repeated = {
-    min_items: 1
-    max_items: 16
-  }];
+  repeated RuleBackend backends = 5 [(buf.validate.field).repeated.max_items = 16];
   // algorithm defines how traffic is spread across the endpoints of a backend.
   Algorithm algorithm = 6 [(buf.validate.field).enum.defined_only = true];
   // health_monitor is optional. When set, active health checking is enabled
   // for every backend of this rule.
   optional HealthMonitor health_monitor = 7;
+  // Omit to retain a known rule's policy. An empty policy clears it.
+  RulePolicy policy = 8;
+  // Observed configuration. Ignored on writes.
+  RuleStatus status = 9;
 
-  option (buf.validate.message).cel = {
-    id: "rule-weight-sum"
-    message: "at least one backend must have a weight greater than zero"
-    expression: "this.backends.exists(b, b.weight > 0)"
-  };
   // Endpoint uniqueness is checked in Go (validateRules); CEL has no set
   // primitive that expresses it without quadratic gymnastics.
 }
 
 // HealthMonitor defines active health check settings for backend endpoints.
+message GrpcHealthCheck {
+  // Empty checks the overall server status.
+  string service_name = 1 [(buf.validate.field).string.max_len = 256];
+}
+
+enum HealthCheckType {
+  HEALTH_CHECK_TYPE_UNSPECIFIED = 0;
+  HEALTH_CHECK_TYPE_HTTP = 1;
+  HEALTH_CHECK_TYPE_TCP = 2;
+  HEALTH_CHECK_TYPE_GRPC = 3;
+}
+
 message HealthMonitor {
   // interval is the time in seconds between successive health checks.
   int32 interval = 1 [(buf.validate.field).int32 = {
@@ -401,6 +860,18 @@ message HealthMonitor {
   // expected_status_codes lists the HTTP status codes that indicate a healthy backend.
   // Example: [200, 201, 202]. Default: [200].
   repeated int32 expected_status_codes = 7;
+  // When present, probe grpc.health.v1.Health/Check.
+  GrpcHealthCheck grpc_health_check = 8;
+  // Unspecified preserves the listener-based default and legacy gRPC checks.
+  HealthCheckType type = 9 [(buf.validate.field).enum.defined_only = true];
+  // Zero uses the backend's serving port.
+  int32 port = 10 [(buf.validate.field).int32 = {gte: 0, lte: 65535}];
+
+  option (buf.validate.message).cel = {
+    id: "grpc-or-http-health-check"
+    message: "gRPC health checks cannot use HTTP health check settings"
+    expression: "!has(this.grpc_health_check) || (this.http_health_check_path == '' && this.http_health_check_method == 0 && size(this.expected_status_codes) == 0)"
+  };
 
   option (buf.validate.message).cel = {
     id: "timeout-less-than-interval"
@@ -415,6 +886,46 @@ message HealthMonitor {
 // Algorithm, backends and health monitoring used to live here and now live on
 // the individual rule, so different paths of the same listener can carry
 // different backends and health checks.
+// TlsCertificate is a certificate chain and its write-only matching PEM key.
+message TlsCertificate {
+  string id = 1;
+  string name = 2 [(buf.validate.field).string.max_len = 128];
+  string certificate_pem = 3 [(buf.validate.field).string.max_len = 32768];
+  string private_key_pem = 4 [(buf.validate.field).string.max_len = 16384];
+}
+
+// Presence replaces the certificate list. Omit to retain it.
+message TlsCertificates {
+  repeated TlsCertificate items = 1 [(buf.validate.field).repeated.max_items = 16];
+}
+
+// ClientCertificateMode is how a TLS listener treats client certificates.
+enum ClientCertificateMode {
+  // CLIENT_CERTIFICATE_MODE_UNSPECIFIED turns client certificate verification off.
+  CLIENT_CERTIFICATE_MODE_UNSPECIFIED = 0;
+  // CLIENT_CERTIFICATE_MODE_REQUIRED rejects a client that does not present a
+  // certificate signed by the CA bundle.
+  CLIENT_CERTIFICATE_MODE_REQUIRED = 1;
+  // CLIENT_CERTIFICATE_MODE_OPTIONAL accepts a client without a certificate and
+  // rejects one whose certificate is not signed by the CA bundle.
+  CLIENT_CERTIFICATE_MODE_OPTIONAL = 2;
+}
+
+// ClientCertificateValidation is mutual TLS on a listener: Envoy verifies the
+// client certificate during the TLS handshake, before any rule is chosen, so it
+// applies to the whole listener and not to a single rule. It needs an HTTP
+// listener with TLS enabled.
+//
+// Sending the message replaces the stored setting; omitting it keeps the stored
+// one, so a client that does not know this field never turns it off. To turn
+// it off, send the message with the mode unspecified and no CA bundle.
+message ClientCertificateValidation {
+  ClientCertificateMode mode = 1 [(buf.validate.field).enum.defined_only = true];
+  // ca_bundle is the PEM CA certificates that client certificates must chain
+  // to. Required when the mode is not unspecified, and empty otherwise.
+  string ca_bundle = 2 [(buf.validate.field).string.max_bytes = 32768];
+}
+
 message Listener {
   reserved 3, 4, 5, 6;
   reserved "algorithm", "backend_refs", "http_route", "health_monitor";
@@ -431,13 +942,13 @@ message Listener {
   bool tls_enabled = 8;
   // tls_cert is the TLS certificate in PEM format. Required when tls_enabled is true.
   string tls_cert = 9;
-  // tls_key is the TLS private key in PEM format. Required when tls_enabled is true.
+  // tls_key is write-only. Omit it to retain the existing key on an update.
   string tls_key = 10;
-  // rules route this listener's traffic. HTTP listeners may carry up to 16;
+  // rules route this listener's traffic. Each HTTP rule has its own route, up to 300 per listener;
   // TCP and UDP listeners carry exactly one.
   repeated ListenerRule rules = 11 [(buf.validate.field).repeated = {
     min_items: 1
-    max_items: 16
+    max_items: 300
   }];
   // hostnames restrict this listener to the given HTTP Host values. Empty
   // means any host. A leading "*." wildcard label is allowed.
@@ -453,12 +964,13 @@ message Listener {
   }];
   // load_balancer_id is the owning load balancer. Set on responses.
   string load_balancer_id = 13;
+  // Reports whether the listener uses a separate route per rule. Ignored on writes.
+  optional bool route_per_rule = 14;
+  TlsCertificates tls_certificates = 15;
+  // client_certificate_validation turns on mutual TLS for this listener. Off by
+  // default.
+  ClientCertificateValidation client_certificate_validation = 16;
 
-  option (buf.validate.message).cel = {
-    id: "tls-cert-required"
-    message: "TLS certificate and key are required when TLS is enabled"
-    expression: "!this.tls_enabled || (this.tls_cert != '' && this.tls_key != '')"
-  };
   option (buf.validate.message).cel = {
     id: "l4-single-rule"
     message: "TCP and UDP listeners support exactly one rule"
@@ -476,8 +988,8 @@ message Listener {
   };
   option (buf.validate.message).cel = {
     id: "http-health-monitor-required"
-    message: "health check path, method, and expected status codes are required when protocol is HTTP and a health monitor is enabled"
-    expression: "this.protocol != 3 || this.rules.all(r, !has(r.health_monitor) || (r.health_monitor.http_health_check_path.startsWith('/') && r.health_monitor.http_health_check_method != 0 && size(r.health_monitor.expected_status_codes) > 0 && r.health_monitor.expected_status_codes.all(c, c >= 100 && c <= 599)))"
+    message: "health check path, method, and expected status codes are required for an HTTP probe on an HTTP listener"
+    expression: "this.protocol != 3 || this.rules.all(r, !has(r.health_monitor) || r.health_monitor.type == 2 || r.health_monitor.type == 3 || has(r.health_monitor.grpc_health_check) || (r.health_monitor.http_health_check_path.startsWith('/') && r.health_monitor.http_health_check_method != 0 && size(r.health_monitor.expected_status_codes) > 0 && r.health_monitor.expected_status_codes.all(c, c >= 100 && c <= 599)))"
   };
 }
 
@@ -534,6 +1046,7 @@ message LoadBalancerSpec {
   // A plain string with a uuid rule rejects the empty value, which is what makes
   // it mandatory.
   string datacenter_uuid = 17 [(buf.validate.field).string.uuid = true];
+  HttpPolicy http_policy = 18;
 
   option (buf.validate.message).cel = {
     id: "spec-id-uuid-format"
@@ -584,6 +1097,15 @@ message LoadBalancerSummary {
   // datacenter_uuid is the datacenter this load balancer belongs to. Read-only:
   // it is fixed when the load balancer is created.
   string datacenter_uuid = 25;
+  // Gateways have an immutable api_gateway:<uuid> identifier and a caller-derived origin.
+  string managed_by = 26;
+  string management_origin = 27;
+  // managed_by_type and managed_by_ref identify the owner. managed_by_ref is the
+  // owner's own identifier for the resource. Rows created before these fields
+  // existed and carrying an api_gateway:<uuid> managed_by report
+  // MANAGED_BY_TYPE_CLOUD_API_GATEWAY.
+  ManagedByType managed_by_type = 28;
+  string managed_by_ref = 29;
 }
 
 // LoadBalancer is the full representation including spec and error details.
@@ -612,6 +1134,11 @@ message LoadBalancer {
   // QoS policy fields.
   bool qos_policy_disabled = 15;
   string qos_policy_id = 16;
+  // Gateways have an immutable api_gateway:<uuid> identifier and a caller-derived origin.
+  string managed_by = 18;
+  string management_origin = 19;
+  ManagedByType managed_by_type = 20;
+  string managed_by_ref = 21;
 }
 
 // ---------------------------------------------------------------------------
@@ -624,6 +1151,21 @@ message CreateLoadBalancerRequest {
   LoadBalancerSpec spec = 2 [(buf.validate.field).required = true];
   // fip is an optional floating IP to pre-assign during creation.
   // If non-empty, fip_state will be set to PROVISIONING after creation.
+  bool api_gateway = 6;
+  // Cloud-be can supply its API gateway identifier. The console receives one generated by this service.
+  string managed_by = 7 [(buf.validate.field).string.max_len = 48];
+  // managed_by_type names the owner of this resource. It replaces api_gateway
+  // and the api_gateway:<uuid> form of managed_by, which keep working: either
+  // means MANAGED_BY_TYPE_CLOUD_API_GATEWAY. Setting it together with
+  // api_gateway is allowed only for that type.
+  ManagedByType managed_by_type = 8;
+  // managed_by_ref is the owner's identifier for the resource, such as a
+  // cloud-be resource id or a Kubernetes namespace/name. Together with the type
+  // it is unique, so a retried create finds the same load balancer. It is
+  // required for every type but MANAGED_BY_TYPE_CLOUD_API_GATEWAY, where one is
+  // generated when it is omitted. At most 36 characters.
+  string managed_by_ref = 9 [(buf.validate.field).string.max_len = 36];
+
   optional string fip = 3;
   // fip_network_id is the external network ID for FIP allocation.
   // Required when fip field is set (i.e., FIP is enabled).
@@ -668,6 +1210,11 @@ message ListLoadBalancersRequest {
   }];
   // page_token is an opaque cursor for pagination. Empty means first page.
   string page_token = 3;
+  // datacenter_uuid optionally filters the results to one datacenter. Empty
+  // means return all. Combines with tenant_id when both are set.
+  string datacenter_uuid = 4;
+  // Omit to list both products.
+  optional bool api_gateway = 5;
 }
 
 message ListLoadBalancersResponse {
@@ -733,6 +1280,14 @@ message AllocateFloatingIpResponse {
 
 message ReleaseFloatingIpRequest {
   string id = 1 [(buf.validate.field).string.uuid = true];
+
+  // delete_floating_ip also deletes the address once it is detached. It
+  // defaults to false: the floating IP is only disassociated from the load
+  // balancer and stays allocated to the tenant, so it can be allocated again.
+  // Deleting is opt-in because it cannot be undone.
+  //
+  // The choice is recorded on the load balancer when the request is accepted.
+  bool delete_floating_ip = 2;
 }
 
 message ReleaseFloatingIpResponse {
@@ -789,6 +1344,10 @@ message UpdateLoadBalancerRequest {
   // another subnet and stops receiving traffic. Send an empty string to clear
   // it; omit the field to leave it untouched.
   optional string vpc_cidr = 18;
+  // Present replaces the HTTP policy. An empty policy clears it.
+  HttpPolicy http_policy = 19;
+  // Set to remove all listeners when the list is empty.
+  bool replace_listeners = 20;
 
   option (buf.validate.message).cel = {
     id: "update-client-conn-limit"
@@ -881,7 +1440,9 @@ message ModifyListenerRequest {
   // same reason. Rules carrying a known id keep it and their backends; rules
   // without one are created fresh. Use the Rule RPCs to change a single rule.
   bool replace_rules = 8;
-  repeated ListenerRule rules = 9 [(buf.validate.field).repeated.max_items = 16];
+  repeated ListenerRule rules = 9 [(buf.validate.field).repeated.max_items = 300];
+  TlsCertificates tls_certificates = 10;
+  ClientCertificateValidation client_certificate_validation = 11;
 
   option (buf.validate.message).cel = {
     id: "modify-listener-hostnames-presence"
@@ -978,6 +1539,8 @@ message ModifyRuleRequest {
   bool disable_health_monitor = 8;
 
   optional int32 priority = 9 [(buf.validate.field).int32.gte = 0];
+  // Omit to retain the policy. An empty policy clears it.
+  RulePolicy policy = 10;
 
   option (buf.validate.message).cel = {
     id: "modify-rule-matches-presence"
@@ -988,11 +1551,6 @@ message ModifyRuleRequest {
     id: "modify-rule-backends-presence"
     message: "replace_backends must be set when backends is provided"
     expression: "this.replace_backends || size(this.backends) == 0"
-  };
-  option (buf.validate.message).cel = {
-    id: "modify-rule-backends-not-empty"
-    message: "a rule must keep at least one backend with a weight greater than zero"
-    expression: "!this.replace_backends || this.backends.exists(b, b.weight > 0)"
   };
   option (buf.validate.message).cel = {
     id: "modify-rule-health-monitor-exclusive"
@@ -1034,7 +1592,7 @@ message SetRulePrioritiesRequest {
   // priorities.
   repeated RulePriority rule_priorities = 2 [(buf.validate.field).repeated = {
     min_items: 1
-    max_items: 16
+    max_items: 300
   }];
 }
 
@@ -1042,4 +1600,113 @@ message SetRulePrioritiesResponse {
   // rules are the listener's rules in their new order.
   repeated ListenerRule rules = 1;
   State state = 2;
+}
+
+// ApiKey exposes credential metadata. Value is set only on issuance or rotation.
+message ApiKey {
+  string id = 1;
+  string load_balancer_id = 2;
+  string name = 3;
+  bool enabled = 4;
+  string usage_plan_id = 5;
+  string value = 6;
+  string value_suffix = 7;
+  google.protobuf.Timestamp created_at = 8;
+}
+
+message CreateApiKeyRequest {
+  string load_balancer_id = 1 [(buf.validate.field).string.uuid = true];
+  string name = 2 [(buf.validate.field).string = {min_len: 1, max_len: 128}];
+  // Omit to generate a random key.
+  string value = 3 [(buf.validate.field).string.pattern = "^$|^[A-Za-z0-9._~-]{20,128}$"];
+  optional bool enabled = 4;
+  string usage_plan_id = 5;
+}
+
+message CreateApiKeyResponse {
+  ApiKey api_key = 1;
+}
+
+message ListApiKeysRequest {
+  string load_balancer_id = 1 [(buf.validate.field).string.uuid = true];
+}
+
+message ListApiKeysResponse {
+  repeated ApiKey api_keys = 1;
+}
+
+message ListApiKeyUsageRequest {
+  string load_balancer_id = 1 [(buf.validate.field).string.uuid = true];
+  repeated string key_ids = 2 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 100
+    unique: true
+    items: {string: {uuid: true}}
+  }];
+  // Queue a re-read of these keys' counters. The controller of the load
+  // balancer's datacenter picks the request up on its next poll; until then
+  // the response carries the previous readings and refresh_pending.
+  bool refresh = 3;
+}
+
+enum ApiKeyUsageStatus {
+  API_KEY_USAGE_STATUS_UNSPECIFIED = 0;
+  API_KEY_USAGE_STATUS_AVAILABLE = 1;
+  API_KEY_USAGE_STATUS_NO_QUOTA = 2;
+  API_KEY_USAGE_STATUS_UNAVAILABLE = 3;
+  // The stored reading no longer describes the plan: its window has ended, or
+  // the plan's quota was edited after it. Used and remaining are left out and
+  // updated_at is when it was read. window_start and resets_at are set only
+  // when the window ended; without them the quota was edited. A refresh gives
+  // the current window.
+  API_KEY_USAGE_STATUS_STALE = 4;
+}
+
+message ApiKeyUsage {
+  string key_id = 1;
+  // AVAILABLE when the latest reading succeeded. UNAVAILABLE when there is no
+  // reading yet or the latest attempt failed; used, remaining and the window
+  // then hold the last successful reading, if updated_at is set.
+  ApiKeyUsageStatus status = 2;
+  // Count recorded by the rate limiter, including attempts it counted but denied.
+  int64 used = 3;
+  int64 remaining = 4;
+  google.protobuf.Timestamp window_start = 5;
+  google.protobuf.Timestamp resets_at = 6;
+  // When the values were read from the rate limiter. Unset before the first
+  // successful reading.
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message ListApiKeyUsageResponse {
+  repeated ApiKeyUsage usage = 1;
+  // A refresh of this load balancer's keys is queued and not yet done.
+  bool refresh_pending = 2;
+}
+
+message ModifyApiKeyRequest {
+  string id = 1 [(buf.validate.field).string.uuid = true];
+  optional string name = 2 [(buf.validate.field).string = {min_len: 1, max_len: 128}];
+  optional bool enabled = 3;
+  bool rotate = 4;
+  // Omit to retain the assignment, or send an empty string to clear it.
+  optional string usage_plan_id = 5;
+}
+
+message ModifyApiKeyResponse {
+  ApiKey api_key = 1;
+}
+
+message DeleteApiKeysRequest {
+  string load_balancer_id = 1 [(buf.validate.field).string.uuid = true];
+  repeated string ids = 2 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 100
+    unique: true
+    items: {string: {uuid: true}}
+  }];
+}
+
+message DeleteApiKeysResponse {
+  repeated string deleted_ids = 1;
 }

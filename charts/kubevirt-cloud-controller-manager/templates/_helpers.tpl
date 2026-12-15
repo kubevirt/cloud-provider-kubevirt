@@ -49,6 +49,19 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
+Name of the managed cluster: passed as --cluster-name, names the kubeconfig
+Secret and the load balancers. Defaults to the release name.
+*/}}
+{{- define "kubevirt-cloud-controller-manager.clusterName" -}}
+{{- default .Release.Name .Values.clusterName }}
+{{- end }}
+
+{{/*
+Where the CA of the LoadBalancer API is mounted.
+*/}}
+{{- define "kubevirt-cloud-controller-manager.rpcCADir" -}}/etc/lbapi-ca{{- end }}
+
+{{/*
 Create the name of the service account to use.
 */}}
 {{- define "kubevirt-cloud-controller-manager.serviceAccountName" -}}

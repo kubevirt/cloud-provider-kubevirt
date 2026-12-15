@@ -7,7 +7,9 @@ you.
 ## 1. Prerequisites
 
 * A Harvester/KubeVirt **infra cluster** where the CCM will run.
-* A reachable **LoadBalancer API** gRPC endpoint (`host:port`, plaintext).
+* A reachable **LoadBalancer API** gRPC endpoint served over TLS (`host:port`
+  or `https://host:port`), and either a Secret with its CA (`rpcCASecretName`)
+  or `rpcInsecureSkipVerify=true`.
 * OpenStack IDs: network, subnet, external (FIP) network, and project/tenant.
 * A **kubeconfig Secret** in the release namespace named
   `<clusterName>-kubeconfig`, with the kubeconfig under the key `value`. This is
@@ -23,6 +25,7 @@ helm install ccm-tenant ./charts/kubevirt-cloud-controller-manager \
   --namespace new3 --create-namespace \
   --set clusterName=capi-slowstart \
   --set rpcServerAddr=10.2.3.250:9000 \
+  --set rpcCASecretName=lbapi-ca \
   --set datacenterUUID=<datacenter-uuid> \
   --set networkID=e31344bd-5840-4e67-b9f4-42f2d022655c \
   --set subnetID=34ae98d5-c02d-48f7-a525-19dc6ea10032 \
@@ -40,6 +43,7 @@ helm install ccm-infra ./charts/kubevirt-cloud-controller-manager \
   --set onlyServiceController=true \
   --set concurrentServiceSyncs=5 \
   --set rpcServerAddr=10.2.3.250:9000 \
+  --set rpcCASecretName=lbapi-ca \
   --set datacenterUUID=<datacenter-uuid> \
   --set fipNetworkID=46a8ddf9-a531-4c81-9451-d221f59b19ea \
   --set ipType=internal
@@ -58,8 +62,10 @@ and either a namespaced `Role`/`RoleBinding` (mode 1) or a
 |-------|---------|---------|
 | `image.repository` / `image.tag` / `image.pullPolicy` | `sumon124816/openstack` / `ccm` / `Always` | CCM image |
 | `resources` | 100m / 128Mi requests | Container resources |
-| `clusterName` | `capi-slowstart` | Passed as `--cluster-name`; also names the kubeconfig Secret (`<clusterName>-kubeconfig`) and is the `cluster.x-k8s.io/cluster-name` value used for the VMI backend fallback |
-| `rpcServerAddr` | `10.2.3.250:9000` | LoadBalancer API gRPC address. Either `host:port` or `http://host:port` — the scheme is stripped before dialing. The transport is plaintext, so `https://` is rejected at startup rather than silently downgraded |
+| `clusterName` | release name | Passed as `--cluster-name`; also names the kubeconfig Secret (`<clusterName>-kubeconfig`), is the `cluster.x-k8s.io/cluster-name` value used for the VMI backend fallback, and is part of the LB names: `kube_service_<clusterName>_<ns>_<svc>`, or `kube_apiserver_<clusterName>_<ns>_<svc>` in mode 2 |
+| `rpcServerAddr` | `10.2.3.250:9000` | LoadBalancer API gRPC address. Either `host:port` or `https://host:port` — the scheme is stripped before dialing. It is always dialed over TLS, so `http://` is rejected |
+| `rpcCASecretName` / `rpcCASecretKey` | — / `ca.crt` | Existing Secret with the CA the LoadBalancer API certificate is verified against; mounted at `/etc/lbapi-ca` |
+| `rpcInsecureSkipVerify` | `false` | Use TLS without verifying the LoadBalancer API certificate. **Exactly one of this and `rpcCASecretName` is required when `rpcServerAddr` is set** |
 | `rpcKeepAlive` | `30` | Deadline for a single RPC attempt, seconds. Each retry gets a fresh one, so an unreachable server blocks a sync for at most `(rpcRetryMax + 1) x rpcKeepAlive` |
 | `rpcRetryMax` | `3` | Extra retry attempts per RPC |
 | `apiKey` | `""` | Bearer token for the LoadBalancer API; empty disables auth |
@@ -210,7 +216,7 @@ While provisioning, `EXTERNAL-IP` stays `<pending>`; the CCM blocks inside
 | `load balancer <id> failed to provision after 3 create attempts` | Hard stop. Fix the underlying problem, then delete the `kubevirt.io/loadbalancer-create-count` and `kubevirt.io/loadbalancer-id` annotations to start over — and delete the orphaned LB via the API |
 | Kamaji `advertiseAddress` never updated | The Service lacks the `kamaji.clastix.io/name` label, `onlyServiceController` is false, or the ClusterRole lacks `kamajicontrolplanes` patch rights |
 | Traffic to an internal VIP lands on the wrong cluster | Confirm the status shows `ipMode: Proxy`; with `VIP` kube-proxy short-circuits the address locally |
-| Deleting the Service leaves an LB behind | The `loadbalancer-id` annotation was lost *and* the LB name no longer matches `a<service-uid-without-dashes>`; delete it via the LoadBalancer API |
+| Deleting the Service leaves an LB behind | The `loadbalancer-id` annotation was lost *and* the LB name matches neither `kube_service_…`/`kube_apiserver_…` nor the older `a<service-uid-without-dashes>`; delete it via the LoadBalancer API |
 
 ## 8. Operational notes
 

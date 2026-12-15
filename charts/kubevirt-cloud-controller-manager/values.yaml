@@ -17,9 +17,17 @@ cloudConfig:
     enabled: true
     zoneAndRegionEnabled: false
 
-# LoadBalancer API gRPC endpoint. Either "host:port" or "http://host:port";
-# TLS is not supported, so https:// is rejected.
+# LoadBalancer API gRPC endpoint. Either "host:port" or "https://host:port";
+# it is always dialed over TLS, so http:// is rejected.
 rpcServerAddr: ""
+# How the LoadBalancer API certificate is checked when rpcServerAddr is set; set
+# exactly one of rpcCASecretName and rpcInsecureSkipVerify.
+# Existing Secret in the release namespace with the CA certificate(s) under
+# rpcCASecretKey.
+rpcCASecretName: ""
+rpcCASecretKey: ca.crt
+# Use TLS without verifying the LoadBalancer API certificate.
+rpcInsecureSkipVerify: false
 rpcKeepAlive: 30
 rpcRetryMax: 3
 networkID: ""
@@ -48,6 +56,9 @@ role:
     - update
   nonResourceURLs: []
 
+# Name of the managed cluster, passed as --cluster-name. It names the kubeconfig
+# Secret (<clusterName>-kubeconfig) and the load balancers, so it must be unique
+# among the clusters sharing a project. Defaults to the release name.
 clusterName: ""
 
 # when true, disables node and route controllers, keeping only loadbalancer (service) + EPS controllers

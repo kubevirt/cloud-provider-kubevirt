@@ -373,6 +373,9 @@ var _ = Describe("LoadBalancer", func() {
 			Expect(*status.Ingress[0].IPMode).To(Equal(corev1.LoadBalancerIPModeVIP))
 			Expect(fakeRPC.createReqs).To(HaveLen(1))
 			Expect(fakeRPC.createReqs[0].Spec.DatacenterUuid).To(Equal(testDatacenterUUID))
+			Expect(fakeRPC.createReqs[0].Name).To(Equal("kube_service_" + clusterName + "_test_service1"))
+			Expect(fakeRPC.createReqs[0].ManagedByType).To(Equal(loadbalancerv1.ManagedByType_MANAGED_BY_TYPE_KUBEVIRT_CCM))
+			Expect(fakeRPC.createReqs[0].ManagedByRef).To(MatchRegexp(`^svc:[0-9a-f]{32}$`))
 		})
 
 		It("Should return error and not call RPC if datacenter UUID is not configured", func() {
@@ -473,6 +476,9 @@ var _ = Describe("LoadBalancer", func() {
 
 			Expect(fakeRPC.createReqs).To(HaveLen(1))
 			Expect(fakeRPC.createReqs[0].IdempotencyKey).ToNot(Equal(string(svc.UID)))
+			// The API keeps the first load balancer's reference until it is
+			// purged, so the replacement needs its own.
+			Expect(fakeRPC.createReqs[0].ManagedByRef).ToNot(Equal(lb.managedByRef(svc, fakeRPC.createReqs[0].Name, string(svc.UID))))
 			Expect(fakeRPC.createReqs[0].Spec.DatacenterUuid).To(Equal(testDatacenterUUID))
 			_, parseErr := uuid.Parse(fakeRPC.createReqs[0].IdempotencyKey)
 			Expect(parseErr).NotTo(HaveOccurred())
@@ -745,6 +751,10 @@ var _ = Describe("LoadBalancer", func() {
 			Expect(status.Ingress[0].IP).To(Equal("203.0.113.2"))
 			Expect(status.Ingress[0].IPMode).ToNot(BeNil())
 			Expect(*status.Ingress[0].IPMode).To(Equal(corev1.LoadBalancerIPModeVIP))
+			Expect(fakeRPC.createReqs).To(HaveLen(1))
+			Expect(fakeRPC.createReqs[0].Name).To(HavePrefix("kube_apiserver_" + clusterName + "_"))
+			Expect(fakeRPC.createReqs[0].ManagedByType).To(Equal(loadbalancerv1.ManagedByType_MANAGED_BY_TYPE_KUBEVIRT_CCM))
+			Expect(fakeRPC.createReqs[0].ManagedByRef).To(MatchRegexp(`^api:[0-9a-f]{32}$`))
 		})
 
 		It("Should set ipMode Proxy and patch KamajiControlPlane in internal mode with OnlyServiceController", func() {

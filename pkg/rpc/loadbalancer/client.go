@@ -2,23 +2,35 @@ package loadbalancer
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"math/rand"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 
 	loadbalancerv1 "kubevirt.io/cloud-provider-kubevirt/pkg/rpc/loadbalancer/gen"
 )
 
 type Config struct {
+	// ServerAddr is "host:port" or "https://host[:port]". The server is always
+	// dialed over TLS.
 	ServerAddr string
+	// CAFile is a PEM file with the CA certificates the server's certificate is
+	// verified against. The system roots are used when it is empty.
+	CAFile string
+	// InsecureSkipVerify still dials TLS but does not verify the server's
+	// certificate. It cannot be combined with CAFile.
+	InsecureSkipVerify bool
 	// Timeout bounds a single RPC attempt. Each retry gets a fresh Timeout.
 	Timeout    time.Duration
 	RetryMax   int
@@ -37,8 +49,10 @@ func (c apiKeyCreds) GetRequestMetadata(ctx context.Context, uri ...string) (map
 	}, nil
 }
 
+// RequireTransportSecurity makes gRPC refuse to send the key over a
+// connection without TLS.
 func (c apiKeyCreds) RequireTransportSecurity() bool {
-	return false
+	return true
 }
 
 type Client struct {
@@ -64,6 +78,12 @@ func NewClient(ctx context.Context, config *Config) (*Client, error) {
 		}
 	}
 
+	creds, err := transportCredentials(config)
+	if err != nil {
+		return nil, err
+	}
+	config.DialOpts = append(config.DialOpts, grpc.WithTransportCredentials(creds))
+
 	if config.ApiKey != "" {
 		config.DialOpts = append(config.DialOpts, grpc.WithPerRPCCredentials(apiKeyCreds{apiKey: config.ApiKey}))
 	}
@@ -87,11 +107,34 @@ func NewClient(ctx context.Context, config *Config) (*Client, error) {
 	}, nil
 }
 
+// transportCredentials returns the TLS credentials the server is dialed with.
+func transportCredentials(config *Config) (credentials.TransportCredentials, error) {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	switch {
+	case config.InsecureSkipVerify && config.CAFile != "":
+		return nil, fmt.Errorf("RPC server TLS: set either a CA file or insecure skip verify, not both")
+	case config.InsecureSkipVerify:
+		tlsConfig.InsecureSkipVerify = true // #nosec G402 -- explicitly requested by the operator
+	case config.CAFile != "":
+		pem, err := os.ReadFile(config.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("RPC server TLS: failed to read CA file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("RPC server TLS: no PEM certificate found in CA file %q", config.CAFile)
+		}
+		tlsConfig.RootCAs = pool
+	}
+	return credentials.NewTLS(tlsConfig), nil
+}
+
 // normalizeServerAddr turns a configured address into a target gRPC can dial.
-// gRPC expects "host:port"; given "http://host:port" it treats the whole string
-// as an address and the dial fails with "too many colons in address", which
-// says nothing about the real problem. An http:// URL is a natural thing to
-// write in a config file, so accept it and strip it down.
+// gRPC expects "host:port"; given "https://host:port" it treats the whole
+// string as an address and the dial fails with "too many colons in address",
+// which says nothing about the real problem. An https:// URL is a natural thing
+// to write in a config file, so accept it and strip it down. http:// is
+// refused: the server is always dialed over TLS.
 //
 // Anything carrying a scheme gRPC understands itself - dns:, unix:,
 // passthrough: - is handed through untouched.
@@ -110,10 +153,9 @@ func normalizeServerAddr(addr string) (string, error) {
 	}
 
 	switch u.Scheme {
-	case "http":
 	case "https":
-		// Silently dialing plaintext would betray what the address asked for.
-		return "", fmt.Errorf("invalid RPC server address %q: TLS is not supported, use http:// or host:port", addr)
+	case "http":
+		return "", fmt.Errorf("invalid RPC server address %q: the server is dialed over TLS, use https:// or host:port", addr)
 	default:
 		return addr, nil
 	}
@@ -125,7 +167,7 @@ func normalizeServerAddr(addr string) (string, error) {
 	}
 	port := u.Port()
 	if port == "" {
-		port = "80"
+		port = "443"
 	}
 	return net.JoinHostPort(host, port), nil
 }

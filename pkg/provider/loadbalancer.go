@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	stdErrors "errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,6 +74,13 @@ const (
 
 	// The API caps a page at 200 and rejects anything below 1.
 	listLoadBalancersPageSize = int32(200)
+
+	// Load balancer names: kube_service_<cluster>_<namespace>_<name> for a
+	// Service, kube_apiserver_<cluster>_<namespace>_<name> for the cluster API
+	// server Service handled with onlyServiceController.
+	serviceLBNamePrefix   = "kube_service_"
+	apiServerLBNamePrefix = "kube_apiserver_"
+	maxLBNameLength       = 255
 )
 
 type rpcLBClient interface {
@@ -124,7 +132,31 @@ func (lb *loadbalancer) GetLoadBalancer(ctx context.Context, clusterName string,
 
 // GetLoadBalancerName is an implementation of LoadBalancer.GetLoadBalancerName.
 func (lb *loadbalancer) GetLoadBalancerName(ctx context.Context, clusterName string, service *corev1.Service) string {
-	return cloudprovider.DefaultLoadBalancerName(service)
+	prefix := serviceLBNamePrefix
+	if lb.useAnnotationConfig() {
+		prefix = apiServerLBNamePrefix
+	}
+	name := fmt.Sprintf("%s%s_%s_%s", prefix, clusterName, service.Namespace, service.Name)
+	if len(name) > maxLBNameLength {
+		name = name[:maxLBNameLength]
+	}
+	return name
+}
+
+// managedByRef is the load balancer's identifier as its owner, unique among the
+// load balancers of KubeVirt CCMs in every datacenter and project. The API takes
+// at most 36 characters, so the name, which carries the cluster, namespace and
+// Service, is hashed with the idempotency key of the creation: "svc:" or, for
+// the API server, "api:" and 32 hex digits. The key makes each creation its own
+// owner, as the API keeps a reference taken until the load balancer that had it
+// is purged: a recreate would otherwise wait for the one it replaces.
+func (lb *loadbalancer) managedByRef(service *corev1.Service, lbName, idempotencyKey string) string {
+	prefix := "svc:"
+	if lb.useAnnotationConfig() {
+		prefix = "api:"
+	}
+	sum := sha256.Sum256([]byte(lb.config.DatacenterUUID + "/" + lb.getTenantID(service) + "/" + lbName + "/" + idempotencyKey))
+	return prefix + hex.EncodeToString(sum[:16])
 }
 
 func (lb *loadbalancer) pendingStatus() *corev1.LoadBalancerStatus {
@@ -231,10 +263,13 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 			QosPolicyDisabled:     true,
 		}
 
+		key := createIdempotencyKey(service, lb.getCreateCount(service))
 		createReq := &loadbalancerv1.CreateLoadBalancerRequest{
 			Name:           lbName,
 			Spec:           spec,
-			IdempotencyKey: createIdempotencyKey(service, lb.getCreateCount(service)),
+			IdempotencyKey: key,
+			ManagedByType:  loadbalancerv1.ManagedByType_MANAGED_BY_TYPE_KUBEVIRT_CCM,
+			ManagedByRef:   lb.managedByRef(service, lbName, key),
 		}
 
 		if lb.isFipEnabled(service) && lb.config.FipNetworkID != "" {
@@ -333,6 +368,7 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 		lb.rpcClient.DeleteLoadBalancer(ctx, &loadbalancerv1.DeleteLoadBalancerRequest{Id: lbID})
 
 		tenantID := lb.getTenantID(service)
+		key := createIdempotencyKey(service, createCount+1)
 
 		createReq := &loadbalancerv1.CreateLoadBalancerRequest{
 			Name: lbName,
@@ -346,7 +382,9 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 				SecurityGroupDisabled: true,
 				QosPolicyDisabled:     true,
 			},
-			IdempotencyKey: createIdempotencyKey(service, createCount+1),
+			IdempotencyKey: key,
+			ManagedByType:  loadbalancerv1.ManagedByType_MANAGED_BY_TYPE_KUBEVIRT_CCM,
+			ManagedByRef:   lb.managedByRef(service, lbName, key),
 		}
 
 		if lb.isFipEnabled(service) && lb.config.FipNetworkID != "" {
@@ -624,7 +662,7 @@ func (lb *loadbalancer) buildListeners(ctx context.Context, service *corev1.Serv
 			Algorithm: defaultAlgorithm,
 			Backends: []*loadbalancerv1.RuleBackend{{
 				Name:      defaultBackendName,
-				Weight:    defaultBackendWeight,
+				Weight:    pointer.Int32(defaultBackendWeight),
 				Endpoints: endpoints,
 			}},
 		}
@@ -986,7 +1024,9 @@ func (lb *loadbalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 	lbID := service.Annotations[LoadBalancerIDAnnotationKey]
 
 	if lbID == "" {
-		found, err := lb.findLoadBalancerByName(ctx, lb.getTenantID(service), lbName)
+		// Load balancers created before the names carried the cluster are
+		// named after the Service UID.
+		found, err := lb.findLoadBalancerByName(ctx, lb.getTenantID(service), lbName, cloudprovider.DefaultLoadBalancerName(service))
 		if err != nil {
 			klog.Errorf("Failed to look up load balancer %s by name: %v", lbName, err)
 			return stdErrors.New(rpc.ToRPCError(err))
@@ -1013,7 +1053,7 @@ func (lb *loadbalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 // findLoadBalancerByName is the fallback for a Service whose id annotation never
 // made it back - without it that load balancer is orphaned on delete. An error
 // is returned rather than swallowed for the same reason.
-func (lb *loadbalancer) findLoadBalancerByName(ctx context.Context, tenantID, lbName string) (string, error) {
+func (lb *loadbalancer) findLoadBalancerByName(ctx context.Context, tenantID string, lbNames ...string) (string, error) {
 	pageToken := ""
 	for {
 		resp, err := lb.rpcClient.ListLoadBalancers(ctx, &loadbalancerv1.ListLoadBalancersRequest{
@@ -1028,7 +1068,7 @@ func (lb *loadbalancer) findLoadBalancerByName(ctx context.Context, tenantID, lb
 		}
 
 		for _, summary := range resp.GetLoadBalancers() {
-			if summary.GetName() == lbName {
+			if lbName := summary.GetName(); slices.Contains(lbNames, lbName) {
 				klog.Infof("Found load balancer by name %s with ID %s", lbName, summary.GetId())
 				return summary.GetId(), nil
 			}

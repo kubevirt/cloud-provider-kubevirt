@@ -253,8 +253,9 @@ unless the Service is one `shouldSkipService` declines.
 
 If the annotation is missing (e.g. it was never persisted), the CCM falls back to
 `ListLoadBalancers` filtered by tenant, paging through the results, and matches on
-the generated LB name (`cloudprovider.DefaultLoadBalancerName(service)` —
-`a<uid>` with dashes stripped). `NOT_FOUND` from the delete call is treated as
+the generated LB name (`kube_service_<cluster>_<ns>_<svc>`, or
+`kube_apiserver_<cluster>_<ns>_<svc>` with `onlyServiceController`), or the
+`a<uid>` name of load balancers created before that. `NOT_FOUND` from the delete call is treated as
 success, so deletion is idempotent. A missing RPC client or a failed lookup is
 reported as an error rather than as success, because the service controller drops
 its cleanup finalizer as soon as this returns nil.
@@ -351,8 +352,15 @@ default), `security_group_disabled: true`, `qos_policy_disabled: true`.
   and `ResetConnectBackoff` + `WaitForStateChange` are used to wait out a server
   restart; calls also use `grpc.WaitForReady(true)`.
 * **Auth** — when `apiKey` is set, per-RPC credentials add
-  `authorization: Bearer <apiKey>`. Transport is plaintext (`insecure`), so the
-  API key only protects against unauthorised callers, not eavesdropping.
+  `authorization: Bearer <apiKey>`. The transport is always TLS, verified
+  against `rpcCAFile` (or the system roots) unless `rpcInsecureSkipVerify` is
+  set, and gRPC refuses to send the key without TLS.
+* **Owner** — every create carries `managed_by_type: KUBEVIRT_CCM` and a
+  `managed_by_ref` of `svc:` (or `api:` with `onlyServiceController`) plus 32
+  hex digits of sha256(`<datacenterUUID>/<tenant>/<LB name>/<idempotency key>`).
+  The key makes each create attempt its own reference: the API keeps a
+  reference taken until its load balancer is purged, so a recreate would
+  otherwise wait for the one it replaces.
 * **Error translation** — `ToRPCError` maps gRPC codes to user-facing messages
   that surface as Service events.
 

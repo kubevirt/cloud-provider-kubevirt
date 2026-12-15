@@ -8,8 +8,6 @@ import (
 	"os"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"gopkg.in/yaml.v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -75,8 +73,17 @@ type LoadBalancerConfig struct {
 	// When disabled the service selector is used.
 	EnableEPSController *bool `yaml:"enableEPSController,omitempty"`
 
-	// RPCServerAddr is the address of the RPC server for load balancer management
+	// RPCServerAddr is the address of the RPC server for load balancer
+	// management, host:port or https://host:port. It is always dialed over TLS.
 	RPCServerAddr string `yaml:"rpcServerAddr,omitempty"`
+
+	// RPCCAFile is a PEM file with the CA certificates the RPC server's
+	// certificate is verified against. The system roots are used when empty.
+	RPCCAFile string `yaml:"rpcCAFile,omitempty"`
+
+	// RPCInsecureSkipVerify dials TLS without verifying the RPC server's
+	// certificate. It cannot be combined with RPCCAFile.
+	RPCInsecureSkipVerify bool `yaml:"rpcInsecureSkipVerify,omitempty"`
 
 	// RPCKeepAlive is the keep-alive period in seconds for RPC connections
 	RPCKeepAlive *int `yaml:"rpcKeepAlive,omitempty"`
@@ -227,14 +234,13 @@ func (c *Cloud) LoadBalancer() (cloudprovider.LoadBalancer, bool) {
 	var rpcClient *rpc.Client
 	if c.config.LoadBalancer.RPCServerAddr != "" {
 		rpcConfig := &rpc.Config{
-			ServerAddr: c.config.LoadBalancer.RPCServerAddr,
-			Timeout:    30 * time.Second,
-			RetryMax:   3,
-			RetryDelay: 100 * time.Millisecond,
-			ApiKey:     c.config.LoadBalancer.ApiKey,
-			DialOpts: []grpc.DialOption{
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-			},
+			ServerAddr:         c.config.LoadBalancer.RPCServerAddr,
+			CAFile:             c.config.LoadBalancer.RPCCAFile,
+			InsecureSkipVerify: c.config.LoadBalancer.RPCInsecureSkipVerify,
+			Timeout:            30 * time.Second,
+			RetryMax:           3,
+			RetryDelay:         100 * time.Millisecond,
+			ApiKey:             c.config.LoadBalancer.ApiKey,
 		}
 		if c.config.LoadBalancer.RPCKeepAlive != nil {
 			rpcConfig.Timeout = time.Duration(*c.config.LoadBalancer.RPCKeepAlive) * time.Second
