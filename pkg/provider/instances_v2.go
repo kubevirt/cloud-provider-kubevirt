@@ -22,7 +22,11 @@ const (
 )
 
 // Must match providerIDs built by cloudprovider.GetInstanceProviderID
-var providerIDRegexp = regexp.MustCompile(`^` + ProviderName + `://([0-9A-Za-z_-]+)$`)
+// The instance ID is a VMI name. KubeVirt accepts VMI names that are DNS
+// subdomains, so the character set has to allow dots: a VMI called
+// "worker-0.example.com" produces the provider ID "kubevirt://worker-0.example.com",
+// and InstanceExists/InstanceShutdown must accept a provider ID this provider built itself.
+var providerIDRegexp = regexp.MustCompile(`^` + ProviderName + `://([0-9A-Za-z_.-]+)$`)
 
 type instancesV2 struct {
 	namespace string
