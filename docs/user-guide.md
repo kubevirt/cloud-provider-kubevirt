@@ -8,8 +8,8 @@ you.
 
 * A Harvester/KubeVirt **infra cluster** where the CCM will run.
 * A reachable **LoadBalancer API** gRPC endpoint served over TLS (`host:port`
-  or `https://host:port`), and either a Secret with its CA (`rpcCASecretName`)
-  or `rpcInsecureSkipVerify=true`.
+  or `https://host:port`), and either its CA certificate (`rpcCA`, PEM) or
+  `rpcInsecureSkipVerify=true`.
 * OpenStack IDs: network, subnet, external (FIP) network, and project/tenant.
 * A **kubeconfig Secret** in the release namespace named
   `<clusterName>-kubeconfig`, with the kubeconfig under the key `value`. This is
@@ -25,7 +25,7 @@ helm install ccm-tenant ./charts/kubevirt-cloud-controller-manager \
   --namespace new3 --create-namespace \
   --set clusterName=capi-slowstart \
   --set rpcServerAddr=10.2.3.250:9000 \
-  --set rpcCASecretName=lbapi-ca \
+  --set-file rpcCA=lbapi-ca.crt \
   --set datacenterUUID=<datacenter-uuid> \
   --set networkID=e31344bd-5840-4e67-b9f4-42f2d022655c \
   --set subnetID=34ae98d5-c02d-48f7-a525-19dc6ea10032 \
@@ -43,7 +43,7 @@ helm install ccm-infra ./charts/kubevirt-cloud-controller-manager \
   --set onlyServiceController=true \
   --set concurrentServiceSyncs=5 \
   --set rpcServerAddr=10.2.3.250:9000 \
-  --set rpcCASecretName=lbapi-ca \
+  --set-file rpcCA=lbapi-ca.crt \
   --set datacenterUUID=<datacenter-uuid> \
   --set fipNetworkID=46a8ddf9-a531-4c81-9451-d221f59b19ea \
   --set ipType=internal
@@ -64,8 +64,8 @@ and either a namespaced `Role`/`RoleBinding` (mode 1) or a
 | `resources` | 100m / 128Mi requests | Container resources |
 | `clusterName` | release name | Passed as `--cluster-name`; also names the kubeconfig Secret (`<clusterName>-kubeconfig`), is the `cluster.x-k8s.io/cluster-name` value used for the VMI backend fallback, and is part of the LB names: `kube_service_<clusterName>_<ns>_<svc>`, or `kube_apiserver_<clusterName>_<ns>_<svc>` in mode 2 |
 | `rpcServerAddr` | `10.2.3.250:9000` | LoadBalancer API gRPC address. Either `host:port` or `https://host:port` — the scheme is stripped before dialing. It is always dialed over TLS, so `http://` is rejected |
-| `rpcCASecretName` / `rpcCASecretKey` | — / `ca.crt` | Existing Secret with the CA the LoadBalancer API certificate is verified against; mounted at `/etc/lbapi-ca` |
-| `rpcInsecureSkipVerify` | `false` | Use TLS without verifying the LoadBalancer API certificate. **Exactly one of this and `rpcCASecretName` is required when `rpcServerAddr` is set** |
+| `rpcCA` | — | PEM CA certificate the LoadBalancer API certificate is verified against. The chart stores it in the Secret `<clusterName>-lbapi-ca` in the release namespace and mounts it at `/etc/lbapi-ca` |
+| `rpcInsecureSkipVerify` | `false` | Use TLS without verifying the LoadBalancer API certificate. **Exactly one of this and `rpcCA` is required when `rpcServerAddr` is set** |
 | `rpcKeepAlive` | `30` | Deadline for a single RPC attempt, seconds. Each retry gets a fresh one, so an unreachable server blocks a sync for at most `(rpcRetryMax + 1) x rpcKeepAlive` |
 | `rpcRetryMax` | `3` | Extra retry attempts per RPC |
 | `apiKey` | `""` | Bearer token for the LoadBalancer API; empty disables auth |

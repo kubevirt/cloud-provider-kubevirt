@@ -21,11 +21,11 @@ cloudConfig:
 # it is always dialed over TLS, so http:// is rejected.
 rpcServerAddr: ""
 # How the LoadBalancer API certificate is checked when rpcServerAddr is set; set
-# exactly one of rpcCASecretName and rpcInsecureSkipVerify.
-# Existing Secret in the release namespace with the CA certificate(s) under
-# rpcCASecretKey.
-rpcCASecretName: ""
-rpcCASecretKey: ca.crt
+# exactly one of rpcCA and rpcInsecureSkipVerify.
+# PEM CA certificate(s) the LoadBalancer API certificate is verified against. The
+# chart stores it in the Secret <clusterName>-lbapi-ca in the release namespace
+# and mounts it.
+rpcCA: ""
 # Use TLS without verifying the LoadBalancer API certificate.
 rpcInsecureSkipVerify: false
 rpcKeepAlive: 30

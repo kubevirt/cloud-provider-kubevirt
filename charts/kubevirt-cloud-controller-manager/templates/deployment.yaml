@@ -14,6 +14,10 @@ spec:
       k8s-app: kubevirt-cloud-controller-manager
   template:
     metadata:
+      {{- if .Values.rpcCA }}
+      annotations:
+        checksum/lbapi-ca: {{ .Values.rpcCA | sha256sum }}
+      {{- end }}
       labels:
         {{- include "kubevirt-cloud-controller-manager.labels" . | nindent 8 }}
         k8s-app: kubevirt-cloud-controller-manager
@@ -47,7 +51,7 @@ spec:
         - mountPath: /etc/cloud
           name: cloud-config
           readOnly: true
-        {{- if .Values.rpcCASecretName }}
+        {{- if .Values.rpcCA }}
         - mountPath: {{ include "kubevirt-cloud-controller-manager.rpcCADir" . }}
           name: lbapi-ca
           readOnly: true
@@ -66,11 +70,8 @@ spec:
       - name: kubeconfig
         secret:
           secretName: {{ include "kubevirt-cloud-controller-manager.clusterName" . }}-kubeconfig
-      {{- if .Values.rpcCASecretName }}
+      {{- if .Values.rpcCA }}
       - name: lbapi-ca
         secret:
-          secretName: {{ .Values.rpcCASecretName }}
-          items:
-          - key: {{ required "rpcCASecretKey is required with rpcCASecretName" .Values.rpcCASecretKey }}
-            path: ca.crt
+          secretName: {{ include "kubevirt-cloud-controller-manager.rpcCASecretName" . }}
       {{- end }}

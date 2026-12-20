@@ -57,8 +57,11 @@ Secret and the load balancers. Defaults to the release name.
 {{- end }}
 
 {{/*
-Where the CA of the LoadBalancer API is mounted.
+The Secret the chart makes from rpcCA, and where it is mounted.
 */}}
+{{- define "kubevirt-cloud-controller-manager.rpcCASecretName" -}}
+{{- include "kubevirt-cloud-controller-manager.clusterName" . }}-lbapi-ca
+{{- end }}
 {{- define "kubevirt-cloud-controller-manager.rpcCADir" -}}/etc/lbapi-ca{{- end }}
 
 {{/*
