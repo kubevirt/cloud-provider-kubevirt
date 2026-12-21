@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	cloudprovider "k8s.io/cloud-provider"
+	"k8s.io/cloud-provider/api"
 	servicehelpers "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,8 +44,15 @@ const (
 	annotationOwnershipLabel      = "cloud-provider.kubevirt.io/annotation-ownership"
 	annotationOwnershipLabelValue = "v1"
 
-	// LoadBalancerNameAnnotation allows overriding the generated load balancer name
-	LoadBalancerNameAnnotation = "kubevirt.io/set-loadbalancer-name"
+	// TenantServiceUIDLabelKey binds an infra Service to the UID of the tenant
+	// Service it was created for. Together with TenantClusterNameLabelKey it is
+	// the ownership record checked before an infra Service is reused or deleted.
+	TenantServiceUIDLabelKey = "cloud-provider.kubevirt.io/tenant-service-uid"
+
+	// NamingStrategyLegacy selects the UID-based names of cloudprovider.DefaultLoadBalancerName (default).
+	NamingStrategyLegacy = "legacy"
+	// NamingStrategySemantic selects names derived from cluster, namespace and service name.
+	NamingStrategySemantic = "semantic"
 
 	// maxServiceNameLength is the maximum length for a Kubernetes service name
 	maxServiceNameLength = 63
@@ -68,8 +76,7 @@ type loadbalancer struct {
 // Implementations must treat the *v1.Service parameter as read-only and not modify it.
 // Parameter 'clusterName' is the name of the cluster as presented to kube-controller-manager
 func (lb *loadbalancer) GetLoadBalancer(ctx context.Context, clusterName string, service *corev1.Service) (status *corev1.LoadBalancerStatus, exists bool, err error) {
-	lbName := lb.GetLoadBalancerName(ctx, clusterName, service)
-	lbService, err := lb.getLoadBalancerService(ctx, lbName)
+	lbService, _, err := lb.findLoadBalancerService(ctx, clusterName, service)
 	if err != nil {
 		klog.Errorf("Failed to get LoadBalancer service: %v", err)
 		return nil, false, err
@@ -82,36 +89,50 @@ func (lb *loadbalancer) GetLoadBalancer(ctx context.Context, clusterName string,
 	return status, true, nil
 }
 
-// GetLoadBalancerName returns the name to use for the infrastructure load balancer service.
-// When NamingStrategy is "semantic", it generates a predictable name from cluster, namespace,
-// and service name (can be overridden per-service with the kubevirt.io/set-loadbalancer-name
-// annotation). Otherwise it falls back to the legacy UID-based naming.
+// GetLoadBalancerName returns the preferred name for a new infrastructure load balancer service:
+// "<cluster>-<namespace>-<name>" when NamingStrategy is "semantic", otherwise the legacy
+// UID-based name. An existing load balancer keeps its name: see findLoadBalancerService.
 func (lb *loadbalancer) GetLoadBalancerName(ctx context.Context, clusterName string, service *corev1.Service) string {
-	if lb.config.NamingStrategy != "semantic" {
+	if lb.config.NamingStrategy != NamingStrategySemantic {
 		return cloudprovider.DefaultLoadBalancerName(service)
 	}
-	if name, ok := service.Annotations[LoadBalancerNameAnnotation]; ok && name != "" {
-		if sanitized := sanitizeDNSName(name); sanitized != "" {
-			return sanitized
-		}
-	}
-	return generateLoadBalancerName(clusterName, service.Namespace, service.Name)
+	return semanticLoadBalancerName(clusterName, service)
 }
 
-// generateLoadBalancerName creates a deterministic, human-readable name from
-// the cluster name, service namespace, and service name. If the result exceeds
-// 63 characters it is truncated with a hash suffix to preserve uniqueness.
-func generateLoadBalancerName(clusterName, serviceNamespace, serviceName string) string {
-	raw := clusterName + "-" + serviceNamespace + "-" + serviceName
+// semanticLoadBalancerName creates a deterministic, human-readable name from the
+// cluster name, service namespace, and service name. The result is a valid Service
+// name (a DNS-1035 label); if it exceeds 63 characters it is truncated and given a
+// hash suffix.
+func semanticLoadBalancerName(clusterName string, service *corev1.Service) string {
+	raw := clusterName + "-" + service.Namespace + "-" + service.Name
 	name := sanitizeDNSName(raw)
+	if name == "" || name[0] < 'a' || name[0] > 'z' {
+		name = strings.TrimRight("lb-"+name, "-")
+	}
 	if len(name) <= maxServiceNameLength {
 		return name
 	}
-	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))[:8]
-	return name[:maxServiceNameLength-9] + "-" + hash
+	return withHashSuffix(name, raw)
 }
 
-// sanitizeDNSName converts a string to a valid DNS label.
+// fallbackLoadBalancerName is used when the semantic name belongs to another
+// Service. Its hash separates tenant Services whose semantic names collide
+// (e.g. "a-b"/"x" and "a"/"b-x").
+func fallbackLoadBalancerName(clusterName string, service *corev1.Service) string {
+	return withHashSuffix(semanticLoadBalancerName(clusterName, service),
+		clusterName+"/"+service.Namespace+"/"+service.Name)
+}
+
+// withHashSuffix appends a short hash of input to name, truncating name to fit.
+func withHashSuffix(name, input string) string {
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(input)))[:8]
+	if limit := maxServiceNameLength - len(hash) - 1; len(name) > limit {
+		name = strings.TrimRight(name[:limit], "-")
+	}
+	return name + "-" + hash
+}
+
+// sanitizeDNSName converts a string to lower-case alphanumerics and single hyphens.
 func sanitizeDNSName(name string) string {
 	name = strings.ToLower(name)
 	name = nonDNSCharsRegexp.ReplaceAllString(name, "-")
@@ -120,14 +141,106 @@ func sanitizeDNSName(name string) string {
 	return name
 }
 
+// loadBalancerNames returns every name an infra Service of the tenant service can
+// have, the one preferred by the current naming strategy first. All of them derive
+// from immutable fields of the tenant service, so a load balancer is found by name
+// after the strategy changes.
+func (lb *loadbalancer) loadBalancerNames(clusterName string, service *corev1.Service) []string {
+	semantic := semanticLoadBalancerName(clusterName, service)
+	fallback := fallbackLoadBalancerName(clusterName, service)
+	legacy := cloudprovider.DefaultLoadBalancerName(service)
+	if lb.config.NamingStrategy == NamingStrategySemantic {
+		return []string{semantic, fallback, legacy}
+	}
+	return []string{legacy, semantic, fallback}
+}
+
+// ownsInfraService reports whether infra belongs to the tenant service in clusterName.
+//
+// The legacy name derives from the tenant Service UID, so it identifies the owner
+// by itself unless the UID label contradicts it. Infra Services from before that
+// label existed are recognized this way.
+//
+// Semantic names can be shared by different tenant Services, so there both the
+// cluster and the UID label must match. Matching namespace and name labels are not
+// enough: they do not distinguish a leftover of a deleted tenant Service from a live
+// Service of another tenant cluster using the same cluster name.
+func ownsInfraService(infra *corev1.Service, clusterName string, service *corev1.Service) bool {
+	if service.UID == "" {
+		return false
+	}
+	uid, labelled := infra.Labels[TenantServiceUIDLabelKey]
+	if infra.Name == cloudprovider.DefaultLoadBalancerName(service) {
+		return !labelled || uid == string(service.UID)
+	}
+	return infra.Labels[TenantClusterNameLabelKey] == clusterName && uid == string(service.UID)
+}
+
+// findLoadBalancerService returns the infra Service that belongs to the tenant
+// service, or nil. In that case held contains the infra Services of other owners
+// found at the names the tenant service could use.
+func (lb *loadbalancer) findLoadBalancerService(ctx context.Context, clusterName string, service *corev1.Service) (owned *corev1.Service, held map[string]*corev1.Service, err error) {
+	held = map[string]*corev1.Service{}
+	for _, name := range lb.loadBalancerNames(clusterName, service) {
+		infra, err := lb.getLoadBalancerService(ctx, name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if infra == nil {
+			continue
+		}
+		if ownsInfraService(infra, clusterName, service) {
+			return infra, nil, nil
+		}
+		held[name] = infra
+	}
+	return nil, held, nil
+}
+
+// newLoadBalancerName picks the name for a new infra Service: the first one not
+// held by another Service. If the holder is a predecessor of the tenant service that
+// is being deleted, its name is waited for, so that a recreated tenant Service gets
+// its predictable name back.
+func (lb *loadbalancer) newLoadBalancerName(clusterName string, service *corev1.Service, held map[string]*corev1.Service) (string, error) {
+	names := lb.loadBalancerNames(clusterName, service)
+	if lb.config.NamingStrategy != NamingStrategySemantic {
+		names = names[:1]
+	}
+	for _, name := range names {
+		holder := held[name]
+		if holder == nil {
+			if name != names[0] {
+				klog.Warningf("Infra Service %s/%s does not belong to tenant Service %s/%s (UID %s) of cluster %s; using name %s",
+					lb.namespace, names[0], service.Namespace, service.Name, service.UID, clusterName, name)
+				if lb.recorder != nil {
+					lb.recorder.Eventf(service, corev1.EventTypeWarning, "LoadBalancerNameConflict",
+						"infrastructure Service name %q is held by another Service or left over from a previous one; using %q", names[0], name)
+				}
+			}
+			return name, nil
+		}
+		isPredecessor := holder.Labels[TenantClusterNameLabelKey] == clusterName &&
+			holder.Labels[TenantServiceNamespaceLabelKey] == service.Namespace &&
+			holder.Labels[TenantServiceNameLabelKey] == service.Name
+		if isPredecessor && holder.DeletionTimestamp != nil {
+			return "", waitForDeletion(holder)
+		}
+	}
+	return "", fmt.Errorf("infrastructure Service name %q belongs to another Service", names[0])
+}
+
+// waitForDeletion returns an error that makes the service controller retry once
+// infra may be gone.
+func waitForDeletion(infra *corev1.Service) error {
+	return api.NewRetryError(fmt.Sprintf("infrastructure Service %q is still being deleted", infra.Name), defaultLoadBalancerCreatePollInterval)
+}
+
 // EnsureLoadBalancer creates a new load balancer 'name', or updates the existing one. Returns the status of the balancer
 // Implementations must treat the *v1.Service and *v1.Node
 // parameters as read-only and not modify them.
 // Parameter 'clusterName' is the name of the cluster as presented to kube-controller-manager
 func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName string, service *corev1.Service, nodes []*corev1.Node) (*corev1.LoadBalancerStatus, error) {
-	lbName := lb.GetLoadBalancerName(ctx, clusterName, service)
-
-	lbService, err := lb.getLoadBalancerService(ctx, lbName)
+	lbService, held, err := lb.findLoadBalancerService(ctx, clusterName, service)
 	if err != nil {
 		klog.Errorf("Failed to get LoadBalancer service: %v", err)
 		return nil, err
@@ -136,7 +249,16 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	ports := lb.createLoadBalancerServicePorts(service)
 	// LoadBalancer already exists, reconcile the mirrored fields if changed
 	if lbService != nil {
+		if lbService.DeletionTimestamp != nil {
+			return nil, waitForDeletion(lbService)
+		}
 		return &lbService.Status.LoadBalancer, lb.reconcileLoadBalancerService(ctx, service, lbService, ports)
+	}
+
+	lbName, err := lb.newLoadBalancerName(clusterName, service, held)
+	if err != nil {
+		klog.Errorf("Failed to create LoadBalancer service: %v", err)
+		return nil, err
 	}
 
 	vmiLabels := map[string]string{
@@ -144,15 +266,16 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 		TenantClusterNameLabelKey: clusterName,
 	}
 
-	lbLabels := map[string]string{
-		TenantServiceNameLabelKey:      service.Name,
-		TenantServiceNamespaceLabelKey: service.Namespace,
-		TenantClusterNameLabelKey:      clusterName,
-	}
-
+	lbLabels := make(map[string]string, len(lb.infraLabels)+4)
 	for key, val := range lb.infraLabels {
 		lbLabels[key] = val
 	}
+	// Ownership labels are set last so infraLabels cannot override them:
+	// ownsInfraService relies on them to recognize this Service again.
+	lbLabels[TenantServiceNameLabelKey] = service.Name
+	lbLabels[TenantServiceNamespaceLabelKey] = service.Namespace
+	lbLabels[TenantClusterNameLabelKey] = clusterName
+	lbLabels[TenantServiceUIDLabelKey] = string(service.UID)
 
 	lbService, err = lb.createLoadBalancerService(ctx, lbName, service, vmiLabels, lbLabels, ports)
 	if err != nil {
@@ -169,6 +292,10 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 		if err != nil {
 			klog.Errorf("Failed to get LoadBalancer service: %v", err)
 			return false, err
+		}
+		// The name may have been reused by another owner in the meantime.
+		if service != nil && service.UID != lbService.UID {
+			return false, fmt.Errorf("infrastructure Service %q was replaced while waiting for its address", lbName)
 		}
 		if service != nil && len(service.Status.LoadBalancer.Ingress) > 0 {
 			lbService = service
@@ -208,6 +335,13 @@ func (lb *loadbalancer) reconcileLoadBalancerService(ctx context.Context, servic
 			lbService.Labels = map[string]string{}
 		}
 		lbService.Labels[annotationOwnershipLabel] = annotationOwnershipLabelValue
+		changed = true
+	}
+	// Record the tenant UID on infra Services created before the label existed.
+	// The cluster label and the selector are left as created, also after a
+	// cluster rename: they describe which VMs back the balancer.
+	if lbService.Labels[TenantServiceUIDLabelKey] != string(service.UID) {
+		lbService.Labels[TenantServiceUIDLabelKey] = string(service.UID)
 		changed = true
 	}
 
@@ -273,20 +407,22 @@ func (lb *loadbalancer) reconcileLoadBalancerService(ctx context.Context, servic
 // Implementations must treat the *v1.Service parameter as read-only and not modify it.
 // Parameter 'clusterName' is the name of the cluster as presented to kube-controller-manager
 func (lb *loadbalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterName string, service *corev1.Service) error {
-	lbName := lb.GetLoadBalancerName(ctx, clusterName, service)
-
-	lbService, err := lb.getLoadBalancerService(ctx, lbName)
-	if err != nil {
-		klog.Errorf("Failed to get LoadBalancer service: %v", err)
-		return err
-	}
-	if lbService != nil {
-		if err = lb.client.Delete(ctx, lbService); err != nil {
+	// Check every possible name, so that no infra Service outlives the finalizer.
+	for _, name := range lb.loadBalancerNames(clusterName, service) {
+		lbService, err := lb.getLoadBalancerService(ctx, name)
+		if err != nil {
+			klog.Errorf("Failed to get LoadBalancer service: %v", err)
+			return err
+		}
+		if lbService == nil || !ownsInfraService(lbService, clusterName, service) {
+			continue
+		}
+		// The name may be reused by another owner after the check above.
+		if err := lb.client.Delete(ctx, lbService, client.Preconditions{UID: &lbService.UID}); err != nil && !errors.IsNotFound(err) {
 			klog.Errorf("Failed to delete LoadBalancer service: %v", err)
 			return err
 		}
 	}
-
 	return nil
 }
 

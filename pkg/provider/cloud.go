@@ -86,11 +86,13 @@ type LoadBalancerConfig struct {
 	// the request is ignored and a Warning event is emitted on the tenant Service.
 	AllowTenantLoadBalancerIP *bool `yaml:"allowTenantLoadBalancerIP,omitempty"`
 
-	// NamingStrategy controls how infrastructure load balancer services are named.
-	// "semantic" generates predictable names from cluster, namespace, and service name
-	// (e.g. "mycluster-default-nginx"). Can be overridden per-service with the
-	// kubevirt.io/set-loadbalancer-name annotation.
-	// "legacy" (default) uses the deprecated Kubernetes UID-based naming.
+	// NamingStrategy controls how new infrastructure load balancer services are named:
+	// "legacy" (default, also when unset) uses the Kubernetes UID-based name;
+	// "semantic" uses "<cluster>-<namespace>-<name>" (e.g. "mycluster-default-nginx"),
+	// shortened to 63 characters with a hash suffix. Any other value is rejected.
+	// An existing load balancer keeps its name when the strategy changes. If the
+	// semantic name belongs to another Service, "<name>-<hash>" is used, then the
+	// legacy name, and a Warning event is recorded.
 	NamingStrategy string `yaml:"namingStrategy,omitempty"`
 }
 
@@ -122,6 +124,12 @@ func NewCloudConfigFromBytes(configBytes []byte) (CloudConfig, error) {
 	err := yaml.Unmarshal(configBytes, &config)
 	if err != nil {
 		return CloudConfig{}, err
+	}
+	switch config.LoadBalancer.NamingStrategy {
+	case "", NamingStrategyLegacy, NamingStrategySemantic:
+	default:
+		return CloudConfig{}, fmt.Errorf("invalid loadBalancer.namingStrategy %q: must be %q or %q",
+			config.LoadBalancer.NamingStrategy, NamingStrategyLegacy, NamingStrategySemantic)
 	}
 	return config, nil
 }

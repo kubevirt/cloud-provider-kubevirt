@@ -49,6 +49,22 @@ var _ = Describe("Cloud config", func() {
 		Expect(config.LoadBalancer.AllowTenantLoadBalancerIP).To(HaveValue(BeTrue()))
 	})
 
+	DescribeTable("Validate loadBalancer.namingStrategy", func(value string, valid bool) {
+		config, err := NewCloudConfigFromBytes([]byte("loadBalancer:\n  namingStrategy: \"" + value + "\"\n"))
+		if valid {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(config.LoadBalancer.NamingStrategy).To(Equal(value))
+		} else {
+			Expect(err).To(MatchError(ContainSubstring("invalid loadBalancer.namingStrategy")))
+		}
+	},
+		Entry("unset", "", true),
+		Entry("legacy", "legacy", true),
+		Entry("semantic", "semantic", true),
+		Entry("wrong case", "Semantic", false),
+		Entry("typo", "semantics", false),
+	)
+
 	DescribeTable("Get CloudConfig from bytes", func(configBytes string, expectedCloudConfig CloudConfig, expectedError error) {
 		config, err := NewCloudConfigFromBytes([]byte(configBytes))
 		Expect(config).To(Equal(expectedCloudConfig))
