@@ -743,7 +743,7 @@ func (c *Controller) reconcileByAddressType(service *v1.Service, tenantSlices []
 
 	// Create the desired endpoint configuration
 	var desiredEndpoints []*discovery.Endpoint
-	desiredEndpoints = c.getDesiredEndpoints(service, tenantSlices)
+	desiredEndpoints = c.getDesiredEndpoints(service, tenantSlices, addressType)
 	desiredEndpointSet := endpointsliceutil.EndpointSet{}
 	desiredEndpointSet.Insert(desiredEndpoints...)
 
@@ -920,7 +920,7 @@ func (c *Controller) newSlice(service *v1.Service, desiredPorts []discovery.Endp
 	return slice
 }
 
-func (c *Controller) getDesiredEndpoints(service *v1.Service, tenantSlices []*discovery.EndpointSlice) []*discovery.Endpoint {
+func (c *Controller) getDesiredEndpoints(service *v1.Service, tenantSlices []*discovery.EndpointSlice, addressType discovery.AddressType) []*discovery.Endpoint {
 	var desiredEndpoints []*discovery.Endpoint
 	var vmiNames []string // Track VMIs this service depends on
 
@@ -1002,12 +1002,9 @@ func (c *Controller) getDesiredEndpoints(service *v1.Service, tenantSlices []*di
 				klog.V(4).Infof("VMI %s has no suitable network interface", vmi.Name)
 				continue
 			}
-			ip := chosen.IP
-			if ip == "" && len(chosen.IPs) > 0 {
-				ip = chosen.IPs[0]
-			}
+			ip := interfaceAddressOfType(chosen, addressType)
 			if ip == "" {
-				klog.V(4).Infof("VMI %s has no IP address on interface %s", vmi.Name, chosen.Name)
+				klog.V(4).Infof("VMI %s has no %s address on interface %s", vmi.Name, addressType, chosen.Name)
 				continue
 			}
 

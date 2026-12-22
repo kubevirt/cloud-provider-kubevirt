@@ -12,6 +12,21 @@ import (
 	kubevirtv1 "kubevirt.io/api/core/v1"
 )
 
+// interfaceAddressOfType returns the interface's address of the given EndpointSlice address type,
+// or "" if it has none. A dual-stack VMI reports the address of its primary family as IP and first
+// in IPs, so the slice of the other family needs the address from IPs.
+func interfaceAddressOfType(iface *kubevirtv1.VirtualMachineInstanceNetworkInterface, addressType discovery.AddressType) string {
+	for _, address := range append([]string{iface.IP}, iface.IPs...) {
+		switch {
+		case addressType == discovery.AddressTypeIPv4 && utilnet.IsIPv4String(address):
+			return address
+		case addressType == discovery.AddressTypeIPv6 && utilnet.IsIPv6String(address):
+			return address
+		}
+	}
+	return ""
+}
+
 // source: https://github.com/kubernetes/endpointslice/blob/master/utils.go#L280
 func getAddressTypesForService(service *v1.Service) sets.Set[discovery.AddressType] {
 	serviceSupportedAddresses := sets.New[discovery.AddressType]()
