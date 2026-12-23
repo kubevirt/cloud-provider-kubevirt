@@ -137,6 +137,7 @@ func generateInfraService(tenantSvc *corev1.Service, ports []corev1.ServicePort)
 				"cluster.x-k8s.io/tenant-service-namespace": tenantSvc.Namespace,
 				"cluster.x-k8s.io/cluster-name":             clusterName,
 				annotationOwnershipLabel:                    annotationOwnershipLabelValue,
+				TenantServiceUIDLabelKey:                    string(tenantSvc.UID),
 			},
 		},
 		Spec: corev1.ServiceSpec{
@@ -152,6 +153,16 @@ func generateInfraService(tenantSvc *corev1.Service, ports []corev1.ServicePort)
 		}
 	}
 	return svc
+}
+
+// expectNoSemanticNames expects the lookups of the semantic and the hashed name that
+// follow the lookup of the legacy name.
+func expectNoSemanticNames(ctx context.Context, c *mockclient.MockClient, cluster string, tenantSvc *corev1.Service) {
+	for _, name := range []string{semanticLoadBalancerName(cluster, tenantSvc), fallbackLoadBalancerName(cluster, tenantSvc)} {
+		c.EXPECT().
+			Get(ctx, client.ObjectKey{Name: name, Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
+			Return(apierrors.NewNotFound(schema.GroupResource{Group: "v1", Resource: "services"}, name))
+	}
 }
 
 var _ = Describe("LoadBalancer", func() {
@@ -178,6 +189,7 @@ var _ = Describe("LoadBalancer", func() {
 				c.EXPECT().Get(ctx, client.ObjectKey{Name: "a6fa1a6582ad011e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).SetArg(2, svcHostnameIngress),
 				c.EXPECT().Get(ctx, client.ObjectKey{Name: "adoesnotexistink8s", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).Return(apierrors.NewNotFound(schema.GroupResource{Group: "v1", Resource: "services"}, "adoesnotexistink8s")),
 			)
+			expectNoSemanticNames(ctx, c, "cluster2", &corev1.Service{ObjectMeta: metav1.ObjectMeta{UID: "does-not-exist-in-k8s"}})
 		})
 
 		DescribeTable("Get loadbalancer", func(serviceUID types.UID, clusterName string, expectedLBStatus *corev1.LoadBalancerStatus, expectedExists bool, expectedError error) {
@@ -293,6 +305,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(checkSvcExistErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -355,6 +368,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(checkSvcExistErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -417,6 +431,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(checkSvcExistErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -479,6 +494,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(checkSvcExistErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -718,6 +734,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(notFoundErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -755,6 +772,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(notFoundErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -814,6 +832,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(notFoundErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -859,6 +878,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: "af6ebf1722bb111e9b210d663bd873d9", Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(notFoundErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			infraService1 := generateInfraService(
 				tenantService,
@@ -941,6 +961,7 @@ var _ = Describe("LoadBalancer", func() {
 			c.EXPECT().
 				Get(ctx, client.ObjectKey{Name: lbServiceName, Namespace: "test"}, gomock.AssignableToTypeOf(&corev1.Service{})).
 				Return(notFoundErr)
+			expectNoSemanticNames(ctx, c, clusterName, tenantService)
 
 			expected := generateInfraService(
 				tenantService,
@@ -1124,8 +1145,12 @@ var _ = Describe("LoadBalancer", func() {
 					infraServiceExist.DeepCopyInto(obj.(*corev1.Service))
 				}
 			}).Return(getSvcErr)
+			if deleteSvcErr == nil && (getSvcErr == nil || apierrors.IsNotFound(getSvcErr)) {
+				// Delete also checks the other possible names.
+				expectNoSemanticNames(ctx, c, clusterName, tenantService)
+			}
 			if getSvcErr == nil {
-				c.EXPECT().Delete(ctx, infraServiceExist).Return(deleteSvcErr)
+				c.EXPECT().Delete(ctx, infraServiceExist, client.Preconditions{UID: &infraServiceExist.UID}).Return(deleteSvcErr)
 			}
 
 			err := lb.EnsureLoadBalancerDeleted(ctx, clusterName, tenantService)

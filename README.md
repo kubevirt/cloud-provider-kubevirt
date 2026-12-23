@@ -160,6 +160,57 @@ loadBalancer:
 > from the infra cluster's shared pool. Only enable these in single-tenant or
 > otherwise trusted setups.
 
+#### Load balancer naming
+
+`loadBalancer.namingStrategy` selects how new infra Services are named:
+
+- `legacy` (default, also when unset): the Kubernetes UID-based name, for
+  example `ad47721e7d45546e4b7b0741d2c68785`.
+- `semantic`: `<cluster>-<namespace>-<name>` of the tenant Service, for example
+  `mycluster-default-nginx`. Names longer than 63 characters are shortened and
+  end in a hash.
+
+Any other value is rejected at startup.
+
+```yaml
+loadBalancer:
+  namingStrategy: semantic
+```
+
+The strategy only names **new** load balancers. Existing ones keep their name and
+address when it changes.
+
+Semantic names are predictable, but not guaranteed to be unique: `a-b`/`x` and
+`a`/`b-x` in one cluster, or `eu-x`/`web` in cluster `prod` and `x`/`web` in
+cluster `prod-eu`, give the same name. The Service created first gets it. The
+other one is named `<semantic name>-<hash>` (or, if that is also in use, gets its
+legacy name), and a `LoadBalancerNameConflict` Warning event is recorded on the
+tenant Service.
+
+The provider records the tenant Service UID in a label on the infra Service. It
+only reuses or deletes an infra Service with a semantic name if both the cluster
+name and the UID match, so Services with colliding names never share or delete
+each other's load balancer. This has two consequences for semantic names:
+
+- Changing the CCM's `--cluster-name` creates new load balancers. The previous
+  ones are left in place and need manual cleanup. With the EndpointSlice
+  controller enabled, remove them promptly: while two infra Services exist for one
+  tenant Service, changes to its endpoints are not propagated.
+- A tenant Service recreated with a new UID, for example by a restore, does not
+  take over a load balancer that was left behind. If the old one is still being
+  deleted, the provider waits for its name to become free.
+
+With semantic names, use a separate infra namespace for each tenant cluster. In a
+shared namespace, a tenant can create a Service whose semantic name is one that
+another tenant cluster or infra component needs.
+
+With either strategy, `infraLabels` cannot override the labels that identify the
+tenant Service on newly created infra Services:
+`cluster.x-k8s.io/cluster-name`, `cluster.x-k8s.io/tenant-service-name`,
+`cluster.x-k8s.io/tenant-service-namespace` and
+`cloud-provider.kubevirt.io/tenant-service-uid`. Earlier versions let `infraLabels`
+replace the first three.
+
 ## How to build a Docker image
 With `make image` you can build a [Docker image](build/images/kubevirt-cloud-controller-manager) containing `kubevirt-cloud-controller-manager`.
 
