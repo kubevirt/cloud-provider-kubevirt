@@ -48,10 +48,15 @@ const (
 	ServiceSubnetIDAnnotationKey          = "loadbalancer.kubevirt.io/subnet-id"
 	ServiceTenantIDAnnotationKey          = "loadbalancer.kubevirt.io/tenant-id"
 	ServiceIpTypeAnnotationKey            = "loadbalancer.kubevirt.io/ip-type"
-	HTTPRoutePathAnnotationKey            = "kubevirt.io/http-path"
-	HTTPRouteMethodAnnotationKey          = "kubevirt.io/http-method"
-	LoadBalancerFinalizer                 = "service.kubernetes.io/load-balancer-cleanup"
-	LoadBalancerPendingHostname           = "pending"
+	// ServiceResourceAnnotationKey says what a Service handled with
+	// onlyServiceController is for, which names its load balancer. Without it,
+	// or with a value not known here, it is a cluster API server.
+	ServiceResourceAnnotationKey = "loadbalancer.kubevirt.io/resource"
+	ServiceResourceDatabase      = "database"
+	HTTPRoutePathAnnotationKey   = "kubevirt.io/http-path"
+	HTTPRouteMethodAnnotationKey = "kubevirt.io/http-method"
+	LoadBalancerFinalizer        = "service.kubernetes.io/load-balancer-cleanup"
+	LoadBalancerPendingHostname  = "pending"
 
 	maxLoadBalancerRetries     = 10
 	maxLoadBalancerCreateCount = 3
@@ -76,11 +81,18 @@ const (
 	listLoadBalancersPageSize = int32(200)
 
 	// Load balancer names: kube_service_<cluster>_<namespace>_<name> for a
-	// Service, kube_apiserver_<cluster>_<namespace>_<name> for the cluster API
-	// server Service handled with onlyServiceController.
+	// Service, and with onlyServiceController
+	// kube_apiserver_<cluster>_<namespace>_<name> for a cluster API server and
+	// kube_database_<cluster>_<namespace>_<name> for a database.
 	serviceLBNamePrefix   = "kube_service_"
 	apiServerLBNamePrefix = "kube_apiserver_"
+	databaseLBNamePrefix  = "kube_database_"
 	maxLBNameLength       = 255
+
+	// What a managed_by_ref starts with, for the same three.
+	serviceLBRefPrefix   = "svc:"
+	apiServerLBRefPrefix = "api:"
+	databaseLBRefPrefix  = "db:"
 )
 
 type rpcLBClient interface {
@@ -132,10 +144,30 @@ func (lb *loadbalancer) GetLoadBalancer(ctx context.Context, clusterName string,
 
 // GetLoadBalancerName is an implementation of LoadBalancer.GetLoadBalancerName.
 func (lb *loadbalancer) GetLoadBalancerName(ctx context.Context, clusterName string, service *corev1.Service) string {
-	prefix := serviceLBNamePrefix
-	if lb.useAnnotationConfig() {
-		prefix = apiServerLBNamePrefix
+	prefix, _ := lb.lbPrefixes(service)
+	return loadBalancerName(prefix, clusterName, service)
+}
+
+// lbPrefixes returns what the name and the managed_by_ref of the Service's load
+// balancer start with. The resource annotation counts only with
+// onlyServiceController, where the platform makes the Services; in a tenant
+// cluster anyone may set it.
+func (lb *loadbalancer) lbPrefixes(service *corev1.Service) (name, ref string) {
+	switch {
+	case !lb.useAnnotationConfig():
+		return serviceLBNamePrefix, serviceLBRefPrefix
+	case lb.isDatabase(service):
+		return databaseLBNamePrefix, databaseLBRefPrefix
+	default:
+		return apiServerLBNamePrefix, apiServerLBRefPrefix
 	}
+}
+
+func (lb *loadbalancer) isDatabase(service *corev1.Service) bool {
+	return lb.useAnnotationConfig() && service.Annotations[ServiceResourceAnnotationKey] == ServiceResourceDatabase
+}
+
+func loadBalancerName(prefix, clusterName string, service *corev1.Service) string {
 	name := fmt.Sprintf("%s%s_%s_%s", prefix, clusterName, service.Namespace, service.Name)
 	if len(name) > maxLBNameLength {
 		name = name[:maxLBNameLength]
@@ -146,15 +178,13 @@ func (lb *loadbalancer) GetLoadBalancerName(ctx context.Context, clusterName str
 // managedByRef is the load balancer's identifier as its owner, unique among the
 // load balancers of KubeVirt CCMs in every datacenter and project. The API takes
 // at most 36 characters, so the name, which carries the cluster, namespace and
-// Service, is hashed with the idempotency key of the creation: "svc:" or, for
-// the API server, "api:" and 32 hex digits. The key makes each creation its own
-// owner, as the API keeps a reference taken until the load balancer that had it
-// is purged: a recreate would otherwise wait for the one it replaces.
+// Service, is hashed with the idempotency key of the creation: "svc:", "api:"
+// for an API server or "db:" for a database, and 32 hex digits. The key makes
+// each creation its own owner, as the API keeps a reference taken until the load
+// balancer that had it is purged: a recreate would otherwise wait for the one it
+// replaces.
 func (lb *loadbalancer) managedByRef(service *corev1.Service, lbName, idempotencyKey string) string {
-	prefix := "svc:"
-	if lb.useAnnotationConfig() {
-		prefix = "api:"
-	}
+	_, prefix := lb.lbPrefixes(service)
 	sum := sha256.Sum256([]byte(lb.config.DatacenterUUID + "/" + lb.getTenantID(service) + "/" + lbName + "/" + idempotencyKey))
 	return prefix + hex.EncodeToString(sum[:16])
 }
@@ -312,12 +342,7 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	lbStatus := getResp.GetLoadBalancer()
 	if lbStatus != nil && lbStatus.State == loadbalancerv1.State_STATE_READY && lbStatus.Ip != "" {
 		if lb.configChanged(service, listeners) {
-			updateReq := &loadbalancerv1.UpdateLoadBalancerRequest{
-				Id:                    lbID,
-				Listeners:             mergeListenerIDs(listeners, lbStatus.GetSpec().GetListeners()),
-				SecurityGroupDisabled: pointer.Bool(true),
-				QosPolicyDisabled:     pointer.Bool(true),
-			}
+			updateReq := lb.updateRequest(lbID, listeners, lbStatus)
 			if _, err := lb.rpcClient.UpdateLoadBalancer(ctx, updateReq); err != nil {
 				klog.Errorf("Failed to update load balancer via RPC: %v", err)
 				return nil, stdErrors.New(rpc.ToRPCError(err))
@@ -418,12 +443,7 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	}
 
 	if lb.configChanged(service, listeners) {
-		updateReq := &loadbalancerv1.UpdateLoadBalancerRequest{
-			Id:                    lbID,
-			Listeners:             mergeListenerIDs(listeners, lbStatus.GetSpec().GetListeners()),
-			SecurityGroupDisabled: pointer.Bool(true),
-			QosPolicyDisabled:     pointer.Bool(true),
-		}
+		updateReq := lb.updateRequest(lbID, listeners, lbStatus)
 		if _, err := lb.rpcClient.UpdateLoadBalancer(ctx, updateReq); err != nil {
 			klog.Errorf("Failed to update load balancer via RPC: %v", err)
 			lb.incrementRetryCount(string(service.UID))
@@ -732,6 +752,24 @@ func listenerProtocol(service *corev1.Service, port corev1.ServicePort) loadbala
 	return loadbalancerv1.Protocol_PROTOCOL_TCP
 }
 
+// updateRequest replaces the listeners of a load balancer. In a tenant cluster it
+// also keeps the security groups and the QoS policy off, as the creation did.
+//
+// With onlyServiceController it leaves them alone: the platform puts security
+// groups on a database's load balancer after it is created, and the API keeps
+// what an update omits.
+func (lb *loadbalancer) updateRequest(lbID string, listeners []*loadbalancerv1.Listener, current *loadbalancerv1.LoadBalancer) *loadbalancerv1.UpdateLoadBalancerRequest {
+	req := &loadbalancerv1.UpdateLoadBalancerRequest{
+		Id:        lbID,
+		Listeners: mergeListenerIDs(listeners, current.GetSpec().GetListeners()),
+	}
+	if !lb.useAnnotationConfig() {
+		req.SecurityGroupDisabled = pointer.Bool(true)
+		req.QosPolicyDisabled = pointer.Bool(true)
+	}
+	return req
+}
+
 // mergeListenerIDs returns desired with the server-assigned identifiers found in
 // current grafted on, matching listeners by port and protocol.
 //
@@ -983,12 +1021,7 @@ func (lb *loadbalancer) UpdateLoadBalancer(ctx context.Context, clusterName stri
 		return stdErrors.New(rpc.ToRPCError(err))
 	}
 
-	if _, err := lb.rpcClient.UpdateLoadBalancer(ctx, &loadbalancerv1.UpdateLoadBalancerRequest{
-		Id:                    lbID,
-		Listeners:             mergeListenerIDs(listeners, getResp.GetLoadBalancer().GetSpec().GetListeners()),
-		SecurityGroupDisabled: pointer.Bool(true),
-		QosPolicyDisabled:     pointer.Bool(true),
-	}); err != nil {
+	if _, err := lb.rpcClient.UpdateLoadBalancer(ctx, lb.updateRequest(lbID, listeners, getResp.GetLoadBalancer())); err != nil {
 		klog.Errorf("Failed to update load balancer via RPC: %v", err)
 		return stdErrors.New(rpc.ToRPCError(err))
 	}
@@ -1026,7 +1059,13 @@ func (lb *loadbalancer) EnsureLoadBalancerDeleted(ctx context.Context, clusterNa
 	if lbID == "" {
 		// Load balancers created before the names carried the cluster are
 		// named after the Service UID.
-		found, err := lb.findLoadBalancerByName(ctx, lb.getTenantID(service), lbName, cloudprovider.DefaultLoadBalancerName(service))
+		names := []string{lbName, cloudprovider.DefaultLoadBalancerName(service)}
+		if lb.isDatabase(service) {
+			// A database's was named as an API server's before it had a prefix
+			// of its own.
+			names = append(names, loadBalancerName(apiServerLBNamePrefix, clusterName, service))
+		}
+		found, err := lb.findLoadBalancerByName(ctx, lb.getTenantID(service), names...)
 		if err != nil {
 			klog.Errorf("Failed to look up load balancer %s by name: %v", lbName, err)
 			return stdErrors.New(rpc.ToRPCError(err))

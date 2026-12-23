@@ -124,6 +124,13 @@ from the Service itself:
 | `loadbalancer.kubevirt.io/subnet-id` | *(required — no fallback)* |
 | `loadbalancer.kubevirt.io/tenant-id` | the Service's namespace |
 | `loadbalancer.kubevirt.io/ip-type` | cloud-config `ipType` |
+| `loadbalancer.kubevirt.io/resource` | a cluster API server |
+
+`resource: database` marks the Service that gives a managed database its address
+(cloud-be sets it). It changes only what the load balancer is called: the name
+starts with `kube_database_` and the `managed_by_ref` with `db:`. Any other value
+counts as an API server, and mode 1 ignores the annotation. Both are set at
+creation, so a load balancer that exists keeps the ones it has.
 
 A Service missing `network-id` **or** `subnet-id` is skipped:
 `EnsureLoadBalancer` returns `cloudprovider.ImplementedElsewhere` and
@@ -254,7 +261,8 @@ unless the Service is one `shouldSkipService` declines.
 If the annotation is missing (e.g. it was never persisted), the CCM falls back to
 `ListLoadBalancers` filtered by tenant, paging through the results, and matches on
 the generated LB name (`kube_service_<cluster>_<ns>_<svc>`, or
-`kube_apiserver_<cluster>_<ns>_<svc>` with `onlyServiceController`), or the
+`kube_apiserver_<cluster>_<ns>_<svc>` with `onlyServiceController`, where a database
+has `kube_database_<cluster>_<ns>_<svc>` and is looked up by both), or the
 `a<uid>` name of load balancers created before that. `NOT_FOUND` from the delete call is treated as
 success, so deletion is idempotent. A missing RPC client or a failed lookup is
 reported as an error rather than as success, because the service controller drops
@@ -330,8 +338,11 @@ current load balancer first and grafts the existing listener, rule and backend i
 onto the new listeners, matching by port and protocol. Only the endpoint list then
 moves; everything else is updated in place.
 
-Load-balancer-level spec fields are fixed: `client_conn_limit: 0` (platform
-default), `security_group_disabled: true`, `qos_policy_disabled: true`.
+Load-balancer-level spec fields are fixed at creation: `client_conn_limit: 0`
+(platform default), `security_group_disabled: true`, `qos_policy_disabled: true`.
+An update in mode 1 sends the last two again. In mode 2 it sends the listeners only:
+the API keeps what an update omits, so security groups or a QoS policy set on the
+load balancer afterwards (cloud-be does so for a database's) survive it.
 
 ## 9. RPC client
 
@@ -356,8 +367,8 @@ default), `security_group_disabled: true`, `qos_policy_disabled: true`.
   against `rpcCAFile` (or the system roots) unless `rpcInsecureSkipVerify` is
   set, and gRPC refuses to send the key without TLS.
 * **Owner** — every create carries `managed_by_type: KUBEVIRT_CCM` and a
-  `managed_by_ref` of `svc:` (or `api:` with `onlyServiceController`) plus 32
-  hex digits of sha256(`<datacenterUUID>/<tenant>/<LB name>/<idempotency key>`).
+  `managed_by_ref` of `svc:` (with `onlyServiceController`, `api:`, or `db:` for
+  a database) plus 32 hex digits of sha256(`<datacenterUUID>/<tenant>/<LB name>/<idempotency key>`).
   The key makes each create attempt its own reference: the API keeps a
   reference taken until its load balancer is purged, so a recreate would
   otherwise wait for the one it replaces.

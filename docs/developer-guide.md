@@ -145,8 +145,9 @@ response — against a server with no API key configured it succeeds for any
 token).
 
 **Security groups / QoS.** Hard-coded to `security_group_disabled: true` and
-`qos_policy_disabled: true` on both create and update. Both have `*_id` fields in
-the proto if you want to wire them to config.
+`qos_policy_disabled: true` on create, and on update in mode 1. In mode 2 the
+update leaves them out (`updateRequest`). Do not add them back there: it would take
+off the security groups cloud-be puts on a database's load balancer.
 
 ## 7. Gotchas
 

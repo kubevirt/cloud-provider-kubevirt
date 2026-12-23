@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -376,6 +377,8 @@ var _ = Describe("LoadBalancer", func() {
 			Expect(fakeRPC.createReqs[0].Name).To(Equal("kube_service_" + clusterName + "_test_service1"))
 			Expect(fakeRPC.createReqs[0].ManagedByType).To(Equal(loadbalancerv1.ManagedByType_MANAGED_BY_TYPE_KUBEVIRT_CCM))
 			Expect(fakeRPC.createReqs[0].ManagedByRef).To(MatchRegexp(`^svc:[0-9a-f]{32}$`))
+			Expect(fakeRPC.createReqs[0].Spec.SecurityGroupDisabled).To(BeTrue())
+			Expect(fakeRPC.createReqs[0].Spec.QosPolicyDisabled).To(BeTrue())
 		})
 
 		It("Should return error and not call RPC if datacenter UUID is not configured", func() {
@@ -526,6 +529,88 @@ var _ = Describe("LoadBalancer", func() {
 			Expect(status.Ingress[0].IP).To(Equal("203.0.113.1"))
 			Expect(status.Ingress[0].IPMode).ToNot(BeNil())
 			Expect(*status.Ingress[0].IPMode).To(Equal(corev1.LoadBalancerIPModeVIP))
+		})
+
+		It("Should leave the security groups and QoS policy alone on update with OnlyServiceController only", func() {
+			ensure := func(svc *corev1.Service) error {
+				_, err := lb.EnsureLoadBalancer(ctx, clusterName, svc, newTestNodes())
+				return err
+			}
+			update := func(svc *corev1.Service) error {
+				return lb.UpdateLoadBalancer(ctx, clusterName, svc, newTestNodes())
+			}
+			for _, tc := range []struct {
+				name  string
+				state loadbalancerv1.State
+				call  func(*corev1.Service) error
+			}{
+				{"ensure, ready", loadbalancerv1.State_STATE_READY, ensure},
+				{"ensure, not ready", loadbalancerv1.State_STATE_UPDATING, ensure},
+				{"node change", loadbalancerv1.State_STATE_READY, update},
+			} {
+				for _, onlyServiceController := range []bool{true, false} {
+					by := fmt.Sprintf("%s, onlyServiceController %t", tc.name, onlyServiceController)
+					fakeRPC := &fakeRPCClient{
+						updateErr: status.Error(codes.InvalidArgument, "stop after the update"),
+						getResp: &loadbalancerv1.GetLoadBalancerResponse{
+							LoadBalancer: &loadbalancerv1.LoadBalancer{Id: "lb-1", Ip: "10.0.0.7", State: tc.state},
+						},
+					}
+					lb.rpcClient = fakeRPC
+					lb.retryCounts = map[string]int{}
+					lb.config.OnlyServiceController = onlyServiceController
+
+					svc := newTenantService()
+					svc.Annotations = map[string]string{
+						LoadBalancerIDAnnotationKey:   "lb-1",
+						ServiceNetworkIDAnnotationKey: "net",
+						ServiceSubnetIDAnnotationKey:  "subnet",
+					}
+
+					Expect(tc.call(svc)).To(HaveOccurred(), by)
+					Expect(fakeRPC.updateReqs).To(HaveLen(1), by)
+					req := fakeRPC.updateReqs[0]
+					Expect(req.Listeners).To(HaveLen(1), by)
+					Expect(req.SecurityGroupIds).To(BeEmpty(), by)
+					Expect(req.QosPolicyId).To(BeNil(), by)
+					if onlyServiceController {
+						Expect(req.SecurityGroupDisabled).To(BeNil(), by)
+						Expect(req.QosPolicyDisabled).To(BeNil(), by)
+					} else {
+						Expect(req.SecurityGroupDisabled).To(HaveValue(BeTrue()), by)
+						Expect(req.QosPolicyDisabled).To(HaveValue(BeTrue()), by)
+					}
+				}
+			}
+		})
+
+		It("Should name the load balancer after what the Service is for", func() {
+			for _, tc := range []struct {
+				onlyServiceController bool
+				resource              string
+				wantName, wantRef     string
+			}{
+				{true, "", "kube_apiserver_", "api:"},
+				{true, "database", "kube_database_", "db:"},
+				{true, "something-else", "kube_apiserver_", "api:"},
+				{false, "", "kube_service_", "svc:"},
+				// Tenants write the annotations of their own Services.
+				{false, "database", "kube_service_", "svc:"},
+			} {
+				lb.config.OnlyServiceController = tc.onlyServiceController
+				svc := newTenantService()
+				svc.Annotations = map[string]string{}
+				if tc.resource != "" {
+					svc.Annotations["loadbalancer.kubevirt.io/resource"] = tc.resource
+				}
+
+				name := lb.GetLoadBalancerName(ctx, clusterName, svc)
+				Expect(name).To(Equal(tc.wantName+clusterName+"_test_service1"), "%+v", tc)
+				// The API takes at most 36 characters.
+				ref := lb.managedByRef(svc, name, string(svc.UID))
+				Expect(ref).To(MatchRegexp("^"+tc.wantRef+"[0-9a-f]{32}$"), "%+v", tc)
+				Expect(len(ref)).To(BeNumerically("<=", 36))
+			}
 		})
 
 		It("Should return error if RPC create fails", func() {
@@ -1065,6 +1150,32 @@ var _ = Describe("LoadBalancer", func() {
 
 			err := lb.EnsureLoadBalancerDeleted(ctx, clusterName, svc)
 			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("Should find a database's LB by the API server name it had before", func() {
+			fakeRPC := &fakeRPCClient{
+				listResp: &loadbalancerv1.ListLoadBalancersResponse{
+					LoadBalancers: []*loadbalancerv1.LoadBalancerSummary{
+						{Name: "kube_apiserver_" + clusterName + "_test_other", Id: "lb-other"},
+						{Name: "kube_apiserver_" + clusterName + "_test_service1", Id: "lb-database"},
+					},
+				},
+				deleteResp: &loadbalancerv1.DeleteLoadBalancerResponse{},
+			}
+			lb.config.OnlyServiceController = true
+			lb.rpcClient = fakeRPC
+
+			svc := newTenantService()
+			svc.Annotations = map[string]string{
+				ServiceNetworkIDAnnotationKey: "net",
+				ServiceSubnetIDAnnotationKey:  "subnet",
+				ServiceResourceAnnotationKey:  ServiceResourceDatabase,
+			}
+
+			err := lb.EnsureLoadBalancerDeleted(ctx, clusterName, svc)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fakeRPC.deleteReqs).To(HaveLen(1))
+			Expect(fakeRPC.deleteReqs[0].Id).To(Equal("lb-database"))
 		})
 
 		It("Should succeed when load balancer not found", func() {

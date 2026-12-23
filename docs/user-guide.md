@@ -62,7 +62,7 @@ and either a namespaced `Role`/`RoleBinding` (mode 1) or a
 |-------|---------|---------|
 | `image.repository` / `image.tag` / `image.pullPolicy` | `sumon124816/openstack` / `ccm` / `Always` | CCM image |
 | `resources` | 100m / 128Mi requests | Container resources |
-| `clusterName` | release name | Passed as `--cluster-name`; also names the kubeconfig Secret (`<clusterName>-kubeconfig`), is the `cluster.x-k8s.io/cluster-name` value used for the VMI backend fallback, and is part of the LB names: `kube_service_<clusterName>_<ns>_<svc>`, or `kube_apiserver_<clusterName>_<ns>_<svc>` in mode 2 |
+| `clusterName` | release name | Passed as `--cluster-name`; also names the kubeconfig Secret (`<clusterName>-kubeconfig`), is the `cluster.x-k8s.io/cluster-name` value used for the VMI backend fallback, and is part of the LB names: `kube_service_<clusterName>_<ns>_<svc>`, or `kube_apiserver_<clusterName>_<ns>_<svc>` in mode 2 (`kube_database_…` for a database) |
 | `rpcServerAddr` | `10.2.3.250:9000` | LoadBalancer API gRPC address. Either `host:port` or `https://host:port` — the scheme is stripped before dialing. It is always dialed over TLS, so `http://` is rejected |
 | `rpcCA` | — | PEM CA certificate the LoadBalancer API certificate is verified against. The chart stores it in the Secret `<clusterName>-lbapi-ca` in the release namespace and mounts it at `/etc/lbapi-ca` |
 | `rpcInsecureSkipVerify` | `false` | Use TLS without verifying the LoadBalancer API certificate. **Exactly one of this and `rpcCA` is required when `rpcServerAddr` is set** |
@@ -98,6 +98,7 @@ and either a namespaced `Role`/`RoleBinding` (mode 1) or a
 | `loadbalancer.kubevirt.io/subnet-id` | **yes** | OpenStack subnet UUID. Missing → the Service is ignored entirely |
 | `loadbalancer.kubevirt.io/tenant-id` | no | OpenStack project UUID; defaults to the Service's namespace |
 | `loadbalancer.kubevirt.io/ip-type` | no | `external` \| `internal` \| `both`; overrides the chart's `ipType` per Service |
+| `loadbalancer.kubevirt.io/resource` | no | `database` names the LB `kube_database_…` instead of `kube_apiserver_…`. Read when the LB is created |
 
 ### Written by the CCM (do not edit)
 
@@ -216,7 +217,7 @@ While provisioning, `EXTERNAL-IP` stays `<pending>`; the CCM blocks inside
 | `load balancer <id> failed to provision after 3 create attempts` | Hard stop. Fix the underlying problem, then delete the `kubevirt.io/loadbalancer-create-count` and `kubevirt.io/loadbalancer-id` annotations to start over — and delete the orphaned LB via the API |
 | Kamaji `advertiseAddress` never updated | The Service lacks the `kamaji.clastix.io/name` label, `onlyServiceController` is false, or the ClusterRole lacks `kamajicontrolplanes` patch rights |
 | Traffic to an internal VIP lands on the wrong cluster | Confirm the status shows `ipMode: Proxy`; with `VIP` kube-proxy short-circuits the address locally |
-| Deleting the Service leaves an LB behind | The `loadbalancer-id` annotation was lost *and* the LB name matches neither `kube_service_…`/`kube_apiserver_…` nor the older `a<service-uid-without-dashes>`; delete it via the LoadBalancer API |
+| Deleting the Service leaves an LB behind | The `loadbalancer-id` annotation was lost *and* the LB name matches neither `kube_service_…`/`kube_apiserver_…`/`kube_database_…` nor the older `a<service-uid-without-dashes>`; delete it via the LoadBalancer API |
 
 ## 8. Operational notes
 
