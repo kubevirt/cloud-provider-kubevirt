@@ -941,7 +941,7 @@ var _ = g.Describe("getDesiredEndpoints", func() {
 		svc := &v1.Service{Spec: v1.ServiceSpec{ExternalTrafficPolicy: v1.ServiceExternalTrafficPolicyTypeCluster}}
 		tenantSlices := []*discoveryv1.EndpointSlice{{AddressType: discoveryv1.AddressTypeIPv4, Endpoints: endpoints}}
 		got := map[string]infraConditions{}
-		for _, e := range c.getDesiredEndpoints(svc, tenantSlices) {
+		for _, e := range c.getDesiredEndpoints(svc, tenantSlices, discoveryv1.AddressTypeIPv4) {
 			got[e.Addresses[0]] = infraConditions{*e.Conditions.Ready, *e.Conditions.Serving, *e.Conditions.Terminating}
 		}
 		return got
@@ -1016,5 +1016,47 @@ var _ = g.Describe("getDesiredEndpoints", func() {
 				tenantEndpoint(node("vm-b"), endpointConditions(true, true, false)),
 			},
 			map[string]infraConditions{"10.244.0.2": {ready: true, serving: true, terminating: false}}),
+	)
+})
+
+var _ = g.Describe("getDesiredEndpoints for a dual-stack VMI", func() {
+	// addresses runs getDesiredEndpoints for one address type against a VM whose interface reports
+	// primary as its address and all as its address list, and returns the infra endpoints' addresses.
+	addresses := func(addressType discoveryv1.AddressType, primary string, all ...string) []string {
+		vmi := createUnstructuredVMINode("vm-a", "infra-vm-a", primary)
+		interfaces, _, _ := unstructured.NestedSlice(vmi.Object, "status", "interfaces")
+		ips := []interface{}{}
+		for _, address := range all {
+			ips = append(ips, address)
+		}
+		interfaces[0].(map[string]interface{})["ipAddresses"] = ips
+		Expect(unstructured.SetNestedSlice(vmi.Object, interfaces, "status", "interfaces")).To(Succeed())
+
+		gvr := schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachineinstances"}
+		c := &Controller{
+			infraNamespace: infraNamespace,
+			infraDynamic: dfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+				map[schema.GroupVersionResource]string{gvr: "VirtualMachineInstanceList"}, vmi),
+		}
+		svc := &v1.Service{Spec: v1.ServiceSpec{ExternalTrafficPolicy: v1.ServiceExternalTrafficPolicyTypeLocal}}
+		vm := "vm-a"
+		tenantSlices := []*discoveryv1.EndpointSlice{{AddressType: addressType, Endpoints: []discoveryv1.Endpoint{{NodeName: &vm}}}}
+		var got []string
+		for _, e := range c.getDesiredEndpoints(svc, tenantSlices, addressType) {
+			got = append(got, e.Addresses...)
+		}
+		return got
+	}
+
+	g.DescribeTable("the infra endpoint carries the VM's address of the slice's address type",
+		func(addressType discoveryv1.AddressType, primary string, all []string, want []string) {
+			Expect(addresses(addressType, primary, all...)).To(Equal(want))
+		},
+		g.Entry("IPv4 slice, IPv4 primary", discoveryv1.AddressTypeIPv4, "10.244.0.1", []string{"10.244.0.1", "fd00::1"}, []string{"10.244.0.1"}),
+		g.Entry("IPv6 slice, IPv4 primary", discoveryv1.AddressTypeIPv6, "10.244.0.1", []string{"10.244.0.1", "fd00::1"}, []string{"fd00::1"}),
+		g.Entry("IPv4 slice, IPv6 primary", discoveryv1.AddressTypeIPv4, "fd00::1", []string{"fd00::1", "10.244.0.1"}, []string{"10.244.0.1"}),
+		g.Entry("IPv6 slice, IPv6 primary", discoveryv1.AddressTypeIPv6, "fd00::1", []string{"fd00::1", "10.244.0.1"}, []string{"fd00::1"}),
+		g.Entry("IPv6 slice, no primary address", discoveryv1.AddressTypeIPv6, "", []string{"10.244.0.1", "fd00::1"}, []string{"fd00::1"}),
+		g.Entry("IPv6 slice, IPv4-only VM: no endpoint", discoveryv1.AddressTypeIPv6, "10.244.0.1", []string{"10.244.0.1"}, []string(nil)),
 	)
 })
