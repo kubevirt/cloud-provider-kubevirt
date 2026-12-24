@@ -1060,3 +1060,19 @@ var _ = g.Describe("getDesiredEndpoints for a dual-stack VMI", func() {
 		g.Entry("IPv6 slice, IPv4-only VM: no endpoint", discoveryv1.AddressTypeIPv6, "10.244.0.1", []string{"10.244.0.1"}, []string(nil)),
 	)
 })
+
+var _ = g.Describe("tenantEPSTracker", func() {
+	g.It("should track an EndpointSlice once", func() {
+		tracker := &tenantEPSTracker{}
+		eps := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "eps", Namespace: tenantNamespace}}
+		Expect(tracker.contains(eps)).To(BeFalse())
+
+		tracker.add(eps)
+		tracker.add(eps)
+		Expect(tracker.contains(eps)).To(BeTrue())
+		Expect(tracker.register).To(HaveLen(1))
+
+		tracker.remove(eps)
+		Expect(tracker.contains(eps)).To(BeFalse())
+	})
+})
