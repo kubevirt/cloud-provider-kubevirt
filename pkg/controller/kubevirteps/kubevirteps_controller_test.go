@@ -1060,3 +1060,39 @@ var _ = g.Describe("getDesiredEndpoints for a dual-stack VMI", func() {
 		g.Entry("IPv6 slice, IPv4-only VM: no endpoint", discoveryv1.AddressTypeIPv6, "10.244.0.1", []string{"10.244.0.1"}, []string(nil)),
 	)
 })
+
+var _ = g.Describe("delete events with a tombstone", func() {
+	var controller *Controller
+
+	g.BeforeEach(func() {
+		controller = setupTestKubevirtEPSController().controller
+	})
+
+	tombstone := func(obj interface{}) cache.DeletedFinalStateUnknown {
+		return cache.DeletedFinalStateUnknown{Key: "ns/name", Obj: obj}
+	}
+
+	g.It("should queue the deleted infra Service", func() {
+		svc := createInfraServiceLB("infra-service", "tenant-service", "test",
+			v1.ServicePort{Port: 80}, v1.ServiceExternalTrafficPolicyCluster)
+		controller.onInfraServiceDelete(tombstone(svc))
+		Expect(controller.queue.Len()).To(Equal(1))
+	})
+
+	g.It("should stop tracking the deleted tenant EndpointSlice", func() {
+		eps := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "eps", Namespace: tenantNamespace}}
+		controller.tenantEPSTracker.add(eps)
+		controller.onTenantEPSDelete(tombstone(eps))
+		Expect(controller.tenantEPSTracker.contains(eps)).To(BeFalse())
+	})
+
+	g.It("should ignore a deleted infra EndpointSlice that it does not manage", func() {
+		controller.onInfraEPSDelete(tombstone(&discoveryv1.EndpointSlice{}))
+		Expect(controller.queue.Len()).To(BeZero())
+	})
+
+	g.It("should ignore an unknown object", func() {
+		controller.onInfraServiceDelete(tombstone("not a Service"))
+		Expect(controller.queue.Len()).To(BeZero())
+	})
+})
