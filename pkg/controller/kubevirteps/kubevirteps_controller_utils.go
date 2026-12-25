@@ -69,7 +69,7 @@ func getAddressTypesForService(service *v1.Service) sets.Set[discovery.AddressTy
 // update the corresponding EndpointSlices in the infra cluster when the tenant cluster's EndpointSlices change.
 type tenantEPSTracker struct {
 	sync.RWMutex
-	register []types.NamespacedName
+	register sets.Set[types.NamespacedName]
 }
 
 func (t *tenantEPSTracker) add(eps *discovery.EndpointSlice) {
@@ -80,7 +80,10 @@ func (t *tenantEPSTracker) add(eps *discovery.EndpointSlice) {
 		Namespace: eps.Namespace,
 		Name:      eps.Name,
 	}
-	t.register = append(t.register, name)
+	if t.register == nil {
+		t.register = sets.New[types.NamespacedName]()
+	}
+	t.register.Insert(name)
 }
 
 func (t *tenantEPSTracker) remove(eps *discovery.EndpointSlice) {
@@ -91,12 +94,7 @@ func (t *tenantEPSTracker) remove(eps *discovery.EndpointSlice) {
 		Namespace: eps.Namespace,
 		Name:      eps.Name,
 	}
-	for i, n := range t.register {
-		if n == name {
-			t.register = append(t.register[:i], t.register[i+1:]...)
-			return
-		}
-	}
+	t.register.Delete(name)
 }
 
 func (t *tenantEPSTracker) contains(eps *discovery.EndpointSlice) bool {
@@ -106,12 +104,7 @@ func (t *tenantEPSTracker) contains(eps *discovery.EndpointSlice) bool {
 		Namespace: eps.Namespace,
 		Name:      eps.Name,
 	}
-	for _, n := range t.register {
-		if n == name {
-			return true
-		}
-	}
-	return false
+	return t.register.Has(name)
 }
 
 // tenantNodeConditions folds the conditions of every tenant endpoint on one node (one VM).
