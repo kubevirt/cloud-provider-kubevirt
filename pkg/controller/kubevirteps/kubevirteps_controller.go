@@ -157,13 +157,7 @@ func (c *Controller) Init() error {
 				c.queue.Add(newRequest(UpdateReq, newObj, oldObj))
 			}
 		},
-		DeleteFunc: func(obj interface{}) {
-			svc := obj.(*v1.Service)
-			if svc.Spec.Type == v1.ServiceTypeLoadBalancer {
-				klog.Infof("Service deleted: %v/%v", svc.Namespace, svc.Name)
-				c.queue.Add(newRequest(DeleteReq, obj, nil))
-			}
-		},
+		DeleteFunc: c.onInfraServiceDelete,
 	})
 	if err != nil {
 		return err
@@ -199,21 +193,7 @@ func (c *Controller) Init() error {
 				c.queue.Add(newRequest(UpdateReq, infraSvc, nil))
 			}
 		},
-		DeleteFunc: func(obj interface{}) {
-			eps := obj.(*discovery.EndpointSlice)
-			if c.tenantEPSTracker.contains(eps) {
-				c.tenantEPSTracker.remove(eps)
-				klog.Infof("get Infra Service for Tenant EndpointSlice: %v/%v", eps.Namespace, eps.Name)
-				var infraSvc *v1.Service
-				infraSvc, err = c.getInfraServiceFromTenantEPS(context.TODO(), eps)
-				if err != nil {
-					klog.Errorf("Failed to get Service in Infra cluster for EndpointSlice %s/%s: %v", eps.Namespace, eps.Name, err)
-					return
-				}
-				klog.Infof("EndpointSlice deleted: %v/%v", eps.Namespace, eps.Name)
-				c.queue.Add(newRequest(DeleteReq, infraSvc, nil))
-			}
-		},
+		DeleteFunc: c.onTenantEPSDelete,
 	})
 	if err != nil {
 		return err
@@ -249,20 +229,7 @@ func (c *Controller) Init() error {
 				}
 			}
 		},
-		DeleteFunc: func(obj interface{}) {
-			eps := obj.(*discovery.EndpointSlice)
-			if c.managedByController(eps) {
-				svc, svcErr := c.getInfraServiceForEPS(context.TODO(), eps)
-				if svcErr != nil {
-					klog.Errorf("Failed to get infra Service for EndpointSlice %s/%s on delete: %v", eps.Namespace, eps.Name, svcErr)
-					return
-				}
-				if svc != nil {
-					klog.Infof("Infra EndpointSlice deleted: %v/%v, requeuing Service: %v/%v", eps.Namespace, eps.Name, svc.Namespace, svc.Name)
-					c.queue.Add(newRequest(DeleteReq, svc, nil))
-				}
-			}
-		},
+		DeleteFunc: c.onInfraEPSDelete,
 	})
 	if err != nil {
 		return err
@@ -292,6 +259,59 @@ func (c *Controller) Init() error {
 	}
 
 	return nil
+}
+
+// deletedObject returns the object of a delete event. The informer wraps it in a
+// cache.DeletedFinalStateUnknown if it missed the delete, e.g. while the watch was disconnected.
+func deletedObject[T any](obj interface{}) (T, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	deleted, ok := obj.(T)
+	if !ok {
+		klog.Errorf("Unexpected object in delete event: %T", obj)
+	}
+	return deleted, ok
+}
+
+func (c *Controller) onInfraServiceDelete(obj interface{}) {
+	svc, ok := deletedObject[*v1.Service](obj)
+	if ok && svc.Spec.Type == v1.ServiceTypeLoadBalancer {
+		klog.Infof("Service deleted: %v/%v", svc.Namespace, svc.Name)
+		c.queue.Add(newRequest(DeleteReq, svc, nil))
+	}
+}
+
+func (c *Controller) onTenantEPSDelete(obj interface{}) {
+	eps, ok := deletedObject[*discovery.EndpointSlice](obj)
+	if !ok || !c.tenantEPSTracker.contains(eps) {
+		return
+	}
+	c.tenantEPSTracker.remove(eps)
+	klog.Infof("get Infra Service for Tenant EndpointSlice: %v/%v", eps.Namespace, eps.Name)
+	infraSvc, err := c.getInfraServiceFromTenantEPS(context.TODO(), eps)
+	if err != nil {
+		klog.Errorf("Failed to get Service in Infra cluster for EndpointSlice %s/%s: %v", eps.Namespace, eps.Name, err)
+		return
+	}
+	klog.Infof("EndpointSlice deleted: %v/%v", eps.Namespace, eps.Name)
+	c.queue.Add(newRequest(DeleteReq, infraSvc, nil))
+}
+
+func (c *Controller) onInfraEPSDelete(obj interface{}) {
+	eps, ok := deletedObject[*discovery.EndpointSlice](obj)
+	if !ok || !c.managedByController(eps) {
+		return
+	}
+	svc, err := c.getInfraServiceForEPS(context.TODO(), eps)
+	if err != nil {
+		klog.Errorf("Failed to get infra Service for EndpointSlice %s/%s on delete: %v", eps.Namespace, eps.Name, err)
+		return
+	}
+	if svc != nil {
+		klog.Infof("Infra EndpointSlice deleted: %v/%v, requeuing Service: %v/%v", eps.Namespace, eps.Name, svc.Namespace, svc.Name)
+		c.queue.Add(newRequest(DeleteReq, svc, nil))
+	}
 }
 
 // handleVMIEvent processes VMI add/update/delete events and triggers reconciliation
